@@ -18,7 +18,7 @@
 //! only a sweep pass ever walks the span a trigger is waiting on.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -67,7 +67,13 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
         //
         // Keyed by `BoatKey`, not by the `Arc`'s address: an address is reused
         // after the last ticket drops a boat, so a newly placed boat could
-        // inherit a departed one's due instant.
+        // inherit a departed one's due instant. The key alone is not enough
+        // either: a hull that winds down and is re-placed under the same key
+        // between two passes would keep its entry, and the pass would walk
+        // the dead hull's clock, frontier and extremes on behalf of the
+        // ledgers riding its replacement. So an entry survives a refresh only
+        // while its `Arc` is the hull placed now; the held `Arc` pins the
+        // address, which is what makes the pointer comparison sound.
         let mut next_due: HashMap<crate::boatyard::BoatKey, (Arc<crate::boatyard::Boat>, Instant)> =
             HashMap::new();
         // Labelled because the per-boat body below breaks on completion: an
@@ -79,8 +85,15 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
             // the latency it had under the old shared cadence too.
             let now = Instant::now();
             let boats = sweep.run.boatyard.boats();
-            let placed_boats: HashSet<_> = boats.iter().map(|boat| boat.key()).collect();
-            next_due.retain(|key, _| placed_boats.contains(key));
+            let placed_boats: HashMap<_, _> = boats
+                .iter()
+                .map(|boat| (boat.key(), Arc::clone(boat)))
+                .collect();
+            next_due.retain(|key, (held, _)| {
+                placed_boats
+                    .get(key)
+                    .is_some_and(|placed| Arc::ptr_eq(placed, held))
+            });
             for boat in boats {
                 next_due.entry(boat.key()).or_insert((boat, now));
             }
@@ -546,9 +559,17 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     // the ledger was attended through is not booked if it
                     // froze before this guard was held, because the boat's
                     // frontier has already moved past it.
+                    //
+                    // The hull is checked after the snapshot, and the order
+                    // is the proof: the key names a river, a speed and a
+                    // placement, not a hull, so the ride the snapshot found
+                    // could be on a replacement placed while this pass
+                    // walked. If this hull is still placed after the
+                    // snapshot, the ride is on it. See `Boat::is_wound_down`.
                     if !account_state
                         .awake_seats()
                         .is_some_and(|seats| seats.contains(&boat_key))
+                        || boat.is_wound_down()
                     {
                         continue;
                     }
@@ -1331,12 +1352,24 @@ mod tests {
         let second = run.account(&theirs_account);
         let symbol = mogwai_protocol::Symbol::from(run.default_symbol.as_ref());
         drop(
-            run.resume(&first, &symbol, 1, mine_conn.resumed_from_freeze)
-                .await,
+            run.resume(
+                &first,
+                &symbol,
+                1,
+                mine_conn.resumed_from_freeze,
+                mine_conn.connection_id,
+            )
+            .await,
         );
         drop(
-            run.resume(&second, &symbol, 1, theirs_conn.resumed_from_freeze)
-                .await,
+            run.resume(
+                &second,
+                &symbol,
+                1,
+                theirs_conn.resumed_from_freeze,
+                theirs_conn.connection_id,
+            )
+            .await,
         );
 
         // The first passenger leaves. Its ledger survives - that is what makes

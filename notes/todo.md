@@ -603,27 +603,27 @@ classes.
 ## Venue and protocol
 
 - **Sweep evidence and the return from a freeze are not bounded by the ride
-  that earned them.** The sweep now re-reads attendance and seats in one
-  registry snapshot under the engine guard, so a ledger frozen at mutation
-  time is never swept and an empty seat set can no longer cancel a book. What
-  remains is one missing concept, an evidence boundary per ride and per hull:
-  (a) the first pass after a return sweeps from the boat's shared
-  `last_swept_ns`, which can predate the return, so funding and settlement
-  instants from the frozen interval reach the ledger; (b) the converse - a
-  ledger that froze while apply waited for its engine skips a funding or
-  settlement instant it was attended through, and the boat frontier never
-  re-offers it; (c) `BoatKey` does not distinguish a replacement hull, so the
-  scheduler can keep a dead hull and apply its evidence to the ledger riding
-  the new one; (d) the returning resume is still decided per connection at
-  commit and run relative to that binder's river and clock: a stalled owing
-  leg retires late and can cancel what another leg placed, an owing leg
-  evicted before binding leaves retirement undone, and `rebase_scans` puts
-  every river on the discharger's clock. Moving the obligation to the ledger
-  was sparred and refused: discharge by the first binder flattens a stalled
-  leg's river, and its clock makes a temporary frontier rewind final. (e) a
-  command dispatcher can take the engine after teardown removed the last
-  record and before `abort`, mutating a frozen book. All need per-ride
-  clocks and evidence bounds, not more gates on the current shape.
+  that earned them.** Hull identity and connection authority are closed (the
+  sweep rejects a replaced hull; every connection-owned engine write checks
+  its own record under the guard). What remains is a chain planned in
+  `notes/RIDE-bound-design.md`: (a) the first pass after a return sweeps
+  from the boat's shared `last_swept_ns`, which can predate the return, so
+  funding, settlement and extremes from the frozen interval reach the
+  ledger; (b) a ledger that froze while apply waited for its engine skips a
+  funding or settlement instant it was attended through; (d) the returning
+  resume is decided per connection and run relative to that binder's river
+  and clock: a stalled owing leg retires late and can cancel what another
+  leg placed, an owing leg evicted before binding leaves retirement undone,
+  and `rebase_scans` puts every river on the discharger's clock. The first
+  link of the plan is financial ordering: funding is charged on the position
+  held at apply time, not at the instant, which is wrong within one pass
+  today and blocks every late or early booking.
+
+- **GTD expiry is judged on the sweeping hull's clock for every river.**
+  `expire_orders` scopes Day expiry by symbol but tests every GTD order
+  against the swept boat's `to_ns`, so a fast river's pass can expire an
+  order resting on a slower river, or on one the ledger no longer rides.
+  Wants GTD scoped to the swept boat's symbol like Day expiry.
 
 - **A completed run still finishes admissions and can lose its liquidation
   batch.** Completion now stops the accept loop, but an upgrade already past

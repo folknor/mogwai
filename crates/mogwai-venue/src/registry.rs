@@ -827,6 +827,27 @@ impl ConnectionRegistry {
         })
     }
 
+    /// Whether connection `connection_id` still holds a record committed onto
+    /// `ledger`. The authority a connection-owned engine write is ordered at:
+    /// asked while the writer holds the ledger's engine guard, so a record
+    /// removed by teardown or displaced by another callsign's commit before
+    /// that instant refuses the write, exactly as the sweep's `awake_seats`
+    /// snapshot under the same guard refuses a pass.
+    pub(crate) fn holds_connection(
+        &self,
+        account_id: &str,
+        ledger: u64,
+        connection_id: u64,
+    ) -> bool {
+        let entries = self.locked();
+        entries.get(account_id).is_some_and(|entry| {
+            entry
+                .connections
+                .iter()
+                .any(|conn| conn.id == connection_id && conn.ledger == ledger)
+        })
+    }
+
     /// Register an account that exists but has never been connected to.
     ///
     /// Called from every mint, so the registry knows an account from the instant
@@ -933,11 +954,6 @@ impl ConnectionRegistry {
         })
     }
 
-    /// Whether nothing is reading this ledger of the account.
-    ///
-    /// Scoped to the ledger for the same reason `is_seated_on` is: a sweep
-    /// holding a replaced ledger must find it frozen, not borrow the
-    /// attendance of the successor that now wears its name.
     /// The boats `ledger` rides, or `None` while it is frozen - both answered
     /// from one snapshot of the connection table.
     ///
@@ -964,6 +980,11 @@ impl ConnectionRegistry {
         )
     }
 
+    /// Whether nothing is reading this ledger of the account.
+    ///
+    /// Scoped to the ledger for the same reason `is_seated_on` is: a sweep
+    /// holding a replaced ledger must find it frozen, not borrow the
+    /// attendance of the successor that now wears its name.
     pub(crate) fn is_frozen(&self, account_id: &str, ledger: u64) -> bool {
         let entries = self.locked();
         entries

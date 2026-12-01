@@ -510,6 +510,20 @@ impl Boat {
     pub(crate) fn key(&self) -> BoatKey {
         self.key.clone()
     }
+
+    /// Whether this hull has been removed from the yard. Set in the same yard
+    /// critical section as the removal, before any replacement under the same
+    /// key can be placed, and never cleared.
+    ///
+    /// That is what lets a holder tell its hull from a replacement without a
+    /// second identity: take a registry snapshot first, then read this. Every
+    /// ride on a hull is released before the hull is removed, so a ride on the
+    /// key in the snapshot belongs to this hull whenever this still reads
+    /// `false` afterwards. Read in the other order it proves nothing, because a
+    /// replacement can be placed and boarded between the two reads.
+    pub(crate) fn is_wound_down(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
 }
 impl Ticket {
     pub(crate) fn boat(&self) -> &Arc<Boat> {

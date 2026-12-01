@@ -121,6 +121,11 @@ pub(crate) enum OrderOutcome {
     /// an `AdmissionRejected`: conflating malformed with over-capacity would
     /// make an admission refusal unreadable as a load signal.
     Diagnostic(VenueMessage),
+    /// The connection no longer holds a record on this ledger, found under the
+    /// engine guard: torn down or displaced. Nothing was mutated and nothing is
+    /// answered - the close the connection is already receiving carries the
+    /// reason - and the dispatcher stops serving its queue.
+    Revoked,
 }
 
 /// Proof that a command has been through `boundary_error` and was found
@@ -805,6 +810,16 @@ pub(crate) async fn process_order_cmd(
         return refuse_all(&order_cmd, lanes, &client_order_id, "market closed", ts);
     }
     let mut engine = account_state.engine.lock().await;
+    // The connection's authority over this ledger, asked under the guard that
+    // performs the mutation. Teardown and a displacing commit both remove the
+    // record without waiting for this task, so a command queued or in flight
+    // when either happens would otherwise move a book its connection no longer
+    // holds - a frozen one, or one another callsign has taken over. Ordered
+    // the way the sweep orders a pass: a record present here is a write
+    // ordered before its removal.
+    if !account_state.holds_connection(lanes.id()) {
+        return OrderOutcome::Revoked;
+    }
     let shape = engine.book_shape();
     let Some(reservation) = lanes.reserve(&order_cmd, &shape, &cleared) else {
         // The engine has not yet been asked to process anything, so nothing
@@ -3625,6 +3640,7 @@ mod calendar_tests {
             Err(OrderOutcome::Refused { .. }) => "Refused",
             Err(OrderOutcome::NotAdmitted(_)) => "NotAdmitted",
             Err(OrderOutcome::Diagnostic(_)) => "Diagnostic",
+            Err(OrderOutcome::Revoked) => "Revoked",
         }
     }
 }

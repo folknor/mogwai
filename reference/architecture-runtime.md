@@ -222,7 +222,7 @@ this account is genuinely owed a scan over. Asking the state directly needs no
 new identity and closes the case whatever produced it; a placement nonce on the
 boat would instead repair the freeze proxy, and was not taken for that reason.
 
-The remaining identity-shaped use is teardown, and it is closed by ownership
+The other identity-shaped use is teardown, and it is closed by ownership
 ordering rather than by widening `BoatKey`. A passenger releases its registry
 ride before its ticket can remove the last boat. Until that release it still
 owns the ticket, so another placement under the same key cannot exist; after
@@ -231,6 +231,25 @@ enforces that order for an upgrade abandoned before its socket handler runs.
 Reversing the order, or adding a path that removes a boat without first retiring
 every registry ride holding its ticket, invalidates the argument and would make
 a placement nonce necessary.
+
+The fill sweeper rests on the same ordering. A hull can wind down and be
+re-placed under its key while a pass holds the old one, so a ride on the key
+does not by itself name the hull the pass walked. The scheduler keeps a boat's
+entry only while its held `Arc` is the hull placed now, and the apply step,
+holding the ledger's engine guard, takes its seat snapshot first and then asks
+whether its hull is wound down (`Boat::is_wound_down`, set under the yard mutex
+at removal). A ride in the snapshot on a hull still placed afterwards is a ride
+on that hull; read in the other order the check proves nothing.
+
+Every connection-owned engine write - a command, the resume, the handoff
+capture - asks under the engine guard whether its own connection record is
+still on the ledger, and does nothing if not. Teardown and a displacing commit
+both remove the record without waiting for the connection's tasks, so without
+that check a queued command could move a frozen book or one another callsign
+had taken over. A record present under the guard orders the write before its
+removal, the same way the sweep's seat snapshot orders a pass. A refused command
+is answered with silence, because the close the connection is receiving already
+says why, and its dispatcher stops serving the queue.
 
 What the account held off the joined river is retired at that moment - resting
 orders cancelled, positions closed at their last mark. A returning socket may

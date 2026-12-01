@@ -739,7 +739,7 @@ async fn dispatch_command(
     account_state: &Arc<crate::run::Account>,
     history_permits: &Arc<tokio::sync::Semaphore>,
     window_end_ns: Option<u64>,
-) {
+) -> Dispatch {
     // Intercepted before the order path, and spawned rather than awaited. This
     // dispatcher is sequential per connection, which is what stops a cancel
     // from overtaking the submit it cancels - and that same sequencing would
@@ -748,7 +748,7 @@ async fn dispatch_command(
     // fill its command queue and close for what is really history contention.
     if let Command::QueryHistory { .. } = cmd {
         spawn_history_page(cmd, state, lanes, boat, history_permits, window_end_ns);
-        return;
+        return Dispatch::Served;
     }
     let class = CommandClass::of(&cmd);
     match process_order_cmd(cmd, state, &state.run, lanes, symbol, boat, account_state).await {
@@ -789,7 +789,20 @@ async fn dispatch_command(
         OrderOutcome::NotAdmitted(frame) | OrderOutcome::Diagnostic(frame) => {
             drop(send_admission(lanes, frame));
         }
+        // Silence, not an admission verdict: the connection is losing its
+        // authority and the close it is receiving says why. The rest of its
+        // queue would meet the same refusal, so the dispatcher stops.
+        OrderOutcome::Revoked => return Dispatch::Revoked,
     }
+    Dispatch::Served
+}
+
+/// Whether the dispatcher may keep serving its queue after one command.
+enum Dispatch {
+    Served,
+    /// The connection's record on its ledger is gone; see
+    /// `OrderOutcome::Revoked`.
+    Revoked,
 }
 
 /// Serve one history page off the dispatcher, on a task of its own.
@@ -1050,7 +1063,7 @@ fn spawn_command_dispatcher(
         // page has bounds of its own - a per-connection permit and the global
         // synthesis slots - rather than leaning on this one.
         while let Some(queued) = commands.recv().await {
-            dispatch_command(
+            let served = dispatch_command(
                 queued.cmd,
                 &state,
                 &lanes,
@@ -1062,6 +1075,9 @@ fn spawn_command_dispatcher(
             )
             .await;
             drop(queued.global_slot);
+            if matches!(served, Dispatch::Revoked) {
+                break;
+            }
         }
     })
 }
@@ -1536,6 +1552,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, mut passenger: Passen
             &passenger.symbol,
             crate::config::sim_now_ns(boat_sim),
             passenger.resumed_from_freeze,
+            lane_id,
         )
         .await;
     // The ledger handoff. A consumer that said which ledger it holds a whole
@@ -1565,16 +1582,21 @@ async fn handle_socket(socket: WebSocket, state: AppState, mut passenger: Passen
     // Its own batch and its own reservation, after the resume's: a swept batch
     // is bounded for one account frame, and the resume may already carry one.
     // A zero-order sweep bound is exactly one account frame at this shape.
+    // Taking the capture writes the ledger (it records the currencies it has
+    // reported), so it obeys the connection-authority rule the command path
+    // and the resume do: a connection displaced since its resume takes none.
     if offer {
         let mut engine = passenger.account_state.engine.lock().await;
-        let mut frame = vec![VenueMessage::AccountState(
-            engine.account_snapshot(crate::config::sim_now_ns(boat_sim)),
-        )];
-        crate::http::stamp_account_risk(&passenger.account_state, &mut frame);
-        let shape = engine.book_shape();
-        drop(engine);
-        if let Some(reservation) = lanes.reserve_swept(&shape, 0, 0) {
-            drop(lanes.submit_produced(reservation, Instant::now(), None, frame));
+        if passenger.account_state.holds_connection(lane_id) {
+            let mut frame = vec![VenueMessage::AccountState(
+                engine.account_snapshot(crate::config::sim_now_ns(boat_sim)),
+            )];
+            crate::http::stamp_account_risk(&passenger.account_state, &mut frame);
+            let shape = engine.book_shape();
+            drop(engine);
+            if let Some(reservation) = lanes.reserve_swept(&shape, 0, 0) {
+                drop(lanes.submit_produced(reservation, Instant::now(), None, frame));
+            }
         }
     }
     let pump = spawn_exec_pump(

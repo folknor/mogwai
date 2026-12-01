@@ -190,8 +190,6 @@ impl Account {
             .is_frozen(self.account_id.as_str(), self.ledger)
     }
 
-    /// Whether this ledger is riding `key`, derived from the connections
-    /// committed onto it. Ledger-scoped for the reason `is_frozen` is.
     /// The boats this ledger rides, or `None` while it is frozen, from one
     /// registry snapshot. See `ConnectionRegistry::awake_seats`.
     pub(crate) fn awake_seats(&self) -> Option<Vec<crate::boatyard::BoatKey>> {
@@ -199,6 +197,16 @@ impl Account {
             .awake_seats(self.account_id.as_str(), self.ledger)
     }
 
+    /// Whether connection `connection_id` still holds a record on this ledger.
+    /// Asked under this ledger's engine guard by every connection-owned engine
+    /// write; see `ConnectionRegistry::holds_connection`.
+    pub(crate) fn holds_connection(&self, connection_id: u64) -> bool {
+        self.registry
+            .holds_connection(self.account_id.as_str(), self.ledger, connection_id)
+    }
+
+    /// Whether this ledger is riding `key`, derived from the connections
+    /// committed onto it. Ledger-scoped for the reason `is_frozen` is.
     pub(crate) fn is_seated_on(&self, key: &crate::boatyard::BoatKey) -> bool {
         self.registry
             .is_seated_on(self.account_id.as_str(), self.ledger, key)
@@ -1907,7 +1915,12 @@ impl Run {
         symbol: &mogwai_protocol::Symbol,
         now_ns: u64,
         returning: bool,
+        connection_id: u64,
     ) -> Vec<mogwai_protocol::VenueMessage> {
+        // Both arms write the book, so both ask under the guard whether the
+        // binding connection still holds its record: one displaced or torn down
+        // while it waited for the engine does nothing, the same authority rule
+        // the command path follows. See `Account::holds_connection`.
         if !returning {
             // Not a first bind, necessarily. An eviction-reconnect lands here
             // too: the newcomer is counted onto the account before the incumbent
@@ -1917,6 +1930,9 @@ impl Run {
             // state itself rather than through the freeze - see
             // `Engine::rebase_future_scans`.
             let mut engine = account_state.engine.lock().await;
+            if !account_state.holds_connection(connection_id) {
+                return Vec::new();
+            }
             let rebased = engine.rebase_future_scans(now_ns);
             if rebased > 0 {
                 tracing::debug!(
@@ -1930,6 +1946,9 @@ impl Run {
             return Vec::new();
         }
         let mut engine = account_state.engine.lock().await;
+        if !account_state.holds_connection(connection_id) {
+            return Vec::new();
+        }
         let events = engine.retire_off_river(symbol, now_ns);
         engine.rebase_scans(now_ns);
         events
@@ -3183,12 +3202,38 @@ pub(crate) mod tests {
 
         // The newcomer binds a river of its own, on a cursor at the origin.
         let resumed_ns = 1_000;
+
+        // First, the displaced incumbent's own late resume - a handler that
+        // was still waiting for the engine when its record went. It no longer
+        // holds a record on this ledger, so it writes nothing: the frontier
+        // stays where acceptance put it rather than being re-based onto a
+        // clock the incumbent no longer has any authority to name.
+        let late = run
+            .resume(
+                &account_state,
+                &symbol,
+                resumed_ns,
+                false,
+                incumbent.connection_id,
+            )
+            .await;
+        assert!(
+            late.is_empty(),
+            "a revoked resume produced events: {late:?}"
+        );
+        assert_eq!(
+            account_state.engine.lock().await.open_orders()[0].scanned_ns,
+            accepted_ns,
+            "a connection whose record was removed re-based the book it no longer holds"
+        );
+
         let events = run
             .resume(
                 &account_state,
                 &symbol,
                 resumed_ns,
                 newcomer.resumed_from_freeze,
+                newcomer.connection_id,
             )
             .await;
         assert!(
