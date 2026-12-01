@@ -1164,9 +1164,8 @@ fn fill_report_from_wire(
         }
     };
     // The wire's own liquidity side, mapped one to one (the fill event
-    // handler maps it the same way). `FillReport` has no `info` bag in
-    // nautilus 0.68, so a reconciled fill reaches nautilus with empty info by
-    // nautilus's construction, not by a choice made here.
+    // handler maps it the same way). `FillReport` still has no `info` bag. Nautilus
+    // constructs the reconciled fill with empty info.
     Some(FillReport::new(
         account_id,
         instrument_id,
@@ -2076,8 +2075,8 @@ impl ExecutionClient for MogwaiExecutionClient {
             )
         });
         // Orders, fills and positions come from one fill-quiet bracket, not
-        // three independent reads: a skew between them is void evidence to
-        // nautilus 0.68. See `mass_status_bracket`.
+        // three independent reads: a skew between them has been void evidence
+        // to nautilus since 0.68. See `mass_status_bracket`.
         let (order_reports, fill_history, position_reports) =
             self.mass_status_bracket(start).await?;
         let open_venue_order_ids: std::collections::HashSet<_> = order_reports
@@ -2565,7 +2564,7 @@ fn report_undelivered_command(cmd: &ExecWsCommand, ctx: &ExecContext) {
 ///
 /// The cancel and modify refusals carry the refused command's own id as
 /// `causation_id`, because here - unlike for a venue answer - the adapter holds
-/// the command. Under nautilus 0.68 that id is what lets the refusal retire
+/// the command. Since nautilus 0.68 that id is what lets the refusal retire
 /// exactly that command: the order FSM (`command_refused`) removes only the
 /// matching pending command, and the live execution manager
 /// (`observe_order_event`) clears only that command's inflight tracking. With
@@ -3503,7 +3502,7 @@ fn handle_exec_message_from(msg: VenueMessage, ctx: &ExecContext, reject_origin:
             // Venue answers - this update and the venue's modify and cancel
             // refusals - carry no causation id, because the wire names no
             // command: the protocol's Cancel and Modify have no command id for
-            // the venue to echo. Under nautilus 0.68 an uncorrelated update or
+            // the venue to echo. Since nautilus 0.68 an uncorrelated update or
             // refusal therefore clears every pending command of its kind on the
             // order and the order's whole inflight check in the live execution
             // manager, so a sibling command still awaiting its answer loses
@@ -4016,8 +4015,8 @@ fn handle_order_filled(fill: &mogwai_protocol::OrderFilled, ctx: &ExecContext) {
         false,
         position_id,
         commission,
-        // Fill `info` stays empty, checked against nautilus 0.68 where it
-        // became v2 venue metadata. Every field the wire fill carries is
+        // Fill `info` stays empty. It has carried v2 venue metadata since
+        // nautilus 0.68. Every field the wire fill carries is
         // already mapped into a typed slot above, so nothing the venue sends
         // is discarded; nautilus's own execution, portfolio and position code
         // never reads the bag; and `FillReport` has no bag at all, so a
@@ -4840,7 +4839,7 @@ mod tests {
     /// A locally synthesized cancel or modify refusal names the exact command
     /// it refuses, and a venue answer names none.
     ///
-    /// Nautilus 0.68 retires only the named command on `Some(id)` - in the
+    /// Since 0.68, nautilus retires only the named command on `Some(id)` - in the
     /// order FSM and in the live manager's inflight tracking - and every
     /// pending command of the kind on `None`. The transport path holds the
     /// command, so anything but its own id would either strand a sibling
@@ -5228,7 +5227,7 @@ mod tests {
     /// A venue trailing stop's activation level survives into the nautilus
     /// report whether the trail is still dormant or already armed.
     ///
-    /// Nautilus 0.68 materializes an external order from
+    /// Since 0.68, nautilus materializes an external order from
     /// `OrderStatusReport.activation_price` into its `OrderInitialized`, so
     /// a reconstruction after a restart rebuilds the trail with the level it
     /// was submitted with. An armed trail still states its activation: once

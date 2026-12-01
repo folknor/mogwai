@@ -141,11 +141,13 @@ The split is absolute:
   made against the fills nautilus actually saw. A refused state is logged and
   dropped, and the account keeps its previous balances for as long as the
   venue keeps reporting states it refuses. Balance rows are upserted per
-  currency, never replaced as a set: a currency absent from a state keeps its
-  last reported balance, so a venue that has emptied a currency must report a
-  zero row, and a row the adapter drops as unrepresentable leaves the old value
-  standing in nautilus. A wallet account is the exception to the authority as
-  well as to the recompute path: it derives `locked` from its own reservations.
+  currency by default. Since 0.69, a state with
+  `BALANCES_SNAPSHOT_COMPLETE_INFO_KEY` set to true and a timestamp at least
+  as recent as the last applied state also zeros every omitted cached
+  currency. The mogwai adapter leaves the flag unset on venue snapshots. A
+  snapshot must report a zero row to clear a currency, and a row dropped as
+  unrepresentable leaves the previous value standing in nautilus. A wallet
+  account derives `locked` from its own reservations.
 - Nautilus is authority for position quantity, average open price, realized and
   unrealized PnL, and notional, all computed from fills plus the instrument
   definition.
@@ -198,9 +200,9 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    settlement: `Engine::settle_read` credits the variation to the balance and
    resets the venue position's average price to the settlement price, emitting
    only an `AccountState`. Real exchanges settle variation into cash the same
-   way, but nautilus never sees the reset, because variation margin has no
-   carrier (see the inbound channel below). On a margin account it keeps
-   computing unrealized PnL from the original fill price, so every settlement
+   way. Nautilus has no live settlement carrier for dated futures (see the
+   inbound channel below). It keeps computing unrealized PnL from the original
+   fill price on a margin account, so every settlement
    since the last fill is counted twice until the position closes. The
    owner's ruling on which side yields is owed.
 
@@ -222,7 +224,7 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    so a borrow deficit or an underwater margin account preserves venue-reported
    reserved margin and lets `free` carry the shortfall.
 3. **Set `is_reported` on every `AccountState`.** Verified: the cash account
-   upserts its balance rows regardless, but clears its local per-instrument
+   applies its balance rows regardless, but clears its local per-instrument
    lock table only under `event.is_reported && !event.balances.is_empty()`, so
    an unreported state leaves a stale lock table. On the live path that table
    is written only by the account manager, which never runs on a
@@ -233,8 +235,9 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    `Some` row to its per-instrument map and a `None` row to its cross-margin
    map keyed by currency, and replaces both wholesale on every state that
    carries any balance or margin row. Two `None` rows in one currency
-   therefore collapse to the last. Margins are the one thing replaced as a
-   set; balances are upserted (see the money section).
+   therefore collapse to the last. Balance rows are upserted by default, with
+   omitted currencies zeroed for a current state marked complete (see the
+   money section).
 5. **Margin is two authorities that never meet.** The venue's reported margins
    populate the account, while the risk engine independently computes its own
    requirement and checks it against the venue's free balance. If the published
@@ -366,11 +369,12 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    `DuplicateNextFill` repeats a trade id and is deduplicated by nautilus at
    order level; it never reaches the void path.
 10. **Command answers name their command only where the adapter holds it.**
-   Verified at 0.68. Nautilus retires a pending modify or cancel by the
+   Verified at 0.69. Nautilus retires a pending modify or cancel by the
    answer's `causation_id`: the order FSM removes only the named pending
    command, and the live execution manager clears only that command's inflight
-   tracking. An answer with no causation id clears every pending command of its
-   kind on the order and the order's whole inflight check. The adapter stamps
+   tracking. An uncorrelated `OrderUpdated`, `OrderModifyRejected` or
+   `OrderCancelRejected` clears every pending command of its kind on the order
+   and the order's whole inflight check. The adapter stamps
    the refused command's own id on the modify and cancel refusals it
    synthesizes for a transport failure. Venue answers - `OrderUpdated` and the
    venue's or admission lane's modify and cancel refusals - carry none, because
@@ -383,11 +387,12 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    in a pending status, which is worse than none. Exact attribution is owed and
    needs the venue to echo a command id on the direct answer.
 
-   Duplicate live fills are unaffected by 0.68's fill-dedup changes: they
-   arrive as `OrderFilled` order events, which the execution engine drops by
-   trade id at order level, and the node's recent-fill gate keys on account,
-   instrument and trade id and only intercepts fill reports, which the live
-   adapter never sends. `batch_cancel_orders` fans out to `cancel_order` child
+   Verified at 0.69. Duplicate live fills arrive as `OrderFilled` order events.
+   The execution engine drops a repeat when the latest fill on the order
+   with the same trade id and side has the same quantity and price. The
+   node's recent-fill gate keys on account, instrument and trade id and
+   intercepts only standalone fill reports, which the live adapter never
+   sends. `batch_cancel_orders` fans out to `cancel_order` child
    by child, each keeping its own command id. `cancel_all_orders` is not
    implemented: nautilus logs it as unimplemented and nothing reaches the
    venue, which has no cancel-all command for the adapter to send.
@@ -431,14 +436,12 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
 
 ## The live inbound channel is closed
 
-Verified at 0.67. `ExecutionEvent` carries `Order`, three order-event batch
-variants, `Report` and `Account`, and the data side carries market data plus the
-answers to the host's own correlated requests: a response, a response envelope,
-or, since 0.67, a request failure naming its reason. So a live venue can push
-order events, execution reports, an `AccountState` (whose balance rows are
-upserted per currency and whose margin rows replace the previous set), or
-market data, and nothing else unbidden. None of them means a payment, so every
-venue-initiated account movement is laundered into one of those.
+Verified at 0.69. `ExecutionEvent` carries `Order`, three order-event batch
+variants, `Report`, `Account` and `Data(CustomData)`. The custom data branch
+publishes to the bus, for example for venue account operations. The data side
+carries market data and answers to the host's correlated requests. Mogwai
+reports venue-initiated cash movements as `AccountState` balance rows. Nautilus
+applies those rows as described in the money section.
 
 - **Liquidation works, and is the pattern to copy.** Verified: the engine's
   venue-initiated fill path names liquidation, auto-deleveraging and settlement
@@ -487,8 +490,8 @@ venue-initiated account movement is laundered into one of those.
   inside the next `AccountState`. It cannot use the liquidation trick, because
   funding moves cash without moving quantity and the fill shape cannot express
   that.
-- **Expiry and halts are deliverable and almost entirely inert.** Verified at
-  0.67: `InstrumentClose` is carried widely through the data, serialization and
+- **Expiry and halts have limited live effects.** Verified at
+  0.69. `InstrumentClose` is carried widely through the data, serialization and
   persistence layers, and the only place that acts on it in full - cancelling
   orders, closing positions, setting market status - is the matching engine,
   which only the backtest exchange and the sandbox adapter instantiate. Since
@@ -496,19 +499,27 @@ venue-initiated account movement is laundered into one of those.
   close for a cached `BinaryOption` settles every open position in it at the
   close price and stops later fills from moving those positions. The live node
   subscribes that for every execution client's venue unless the client
-  declares `settles_contract_expirations`. No other class is touched and no
-  order is cancelled, and mogwai publishes no binary option, so for every class
-  it serves expiry still changes nothing on live. `InstrumentStatus` carrying a
-  halt is cached and published by the data engine and acted on by nothing
-  outside the matching engine. On live they inform the strategy and change
-  nothing.
-- **Variation margin settlement, dividends and splits have no carrier at all**,
-  live or backtest. Verified: no dividend, split or corporate-action type exists
-  anywhere under the model crate.
+  declares `settles_contract_expirations`. Since 0.69,
+  `reconcile_option_deliveries` also settles open `CryptoOption` positions for
+  the reporting account from `ExecutionMassStatus::option_deliveries` through
+  `settlement::settle_option_delivery`. `option_expiration` restricts this path
+  to Deribit, and settlement checks the expiry timestamp and cached exposure
+  against the delivery. Neither live path cancels orders or settles dated
+  futures, and neither applies to mogwai. The data engine caches and publishes
+  `InstrumentStatus` halts. The matching engine is the only consumer that
+  acts on them.
+- **Variation margin settlement is wired for futures-style options in backtest.**
+  Since 0.69, the backtest exchange enables the `MarginAccount` ledger with
+  `initialize_option_variations`. `record_option_variation_fill` records the
+  fill basis, `settle_option_variation` books cash and moves the clearing
+  basis, and `Portfolio` values those options from the ledger. The class gate
+  excludes `FuturesContract`, and the live path has no ledger initialization
+  or settlement dispatch.
+- **Dividends and splits have no carrier.** The model crate defines no
+  dividend, split or corporate-action event.
 
-The pattern across all of it: the live path can inform but cannot act, with the
-single exception of binary-option expiry. Where an upstream carrier does not
-exist, the honest course is what real venues do - funding through
+Where an upstream carrier does not exist, the honest course is what real
+venues do - funding through
 `AccountState`, liquidation and expiry settlement through venue-initiated
 fills, halts through `InstrumentStatus` - because it is what a real
 integration experiences, and it is lossy in exactly the way that motivates the
@@ -605,10 +616,10 @@ type gained only a check that a named tick scheme is registered, and `convert`
 names none. Nor did the 0.67 sweep: no instrument type's
 fields or checks changed.
 
-One guard is backtest-only. Verified 2026-10-29 at the 0.67 pin:
-`SimulatedExchange::add_instrument` refuses a cash account trading
-`CryptoPerpetual`, `CryptoFuture`, `FuturesContract` or `PerpetualContract`. At
-0.63 the match left out both dated types, so a cash account held a dated future
-with no complaint. The check lives in the backtest exchange, so a live node
-against this venue still meets no such refusal: do not rely on nautilus to catch
-a misdeclared future on the live path.
+Verified at 0.69. `SimulatedExchange::add_instrument` delegates account and
+instrument validation to `OrderMatchingEngine::validate_account_instrument`
+in the execution crate. The validator refuses `CryptoPerpetual`,
+`CryptoFuture`, `FuturesContract` and `PerpetualContract` on a cash account.
+At 0.63 the match left out both dated types, so a cash account held a dated
+future with no complaint. A live node against mogwai does not run this
+validator.

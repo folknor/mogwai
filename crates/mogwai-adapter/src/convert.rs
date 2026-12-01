@@ -31,7 +31,7 @@ use crate::{MOGWAI_VENUE, MOGWAI_VENUE_STR};
 /// The old `decimal_to_f64` then `new_checked` route lost digits past roughly
 /// sixteen significant (a nine-decimal price above ten million), which the
 /// wire's string-only decimal rule exists to prevent. Excess fractional digits
-/// round half to even, the same mode nautilus 0.68 uses for its own
+/// round half to even, the same mode nautilus uses for its own
 /// `Order.avg_px` and `make_price_from_decimal`; the range is checked on the
 /// rounded raw, so what is refused is what would not fit. An over-precise
 /// `price_precision` a havoc'd instrument advertises, or a magnitude past the

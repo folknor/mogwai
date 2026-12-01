@@ -37,65 +37,6 @@ delete the file when it is empty.
    before it creates clients. Read it against the adapter's design of
    reporting undelivered commands as rejected, then rule.
 
-## Durable docs to correct
-
-9. **`reference/nautilus.md`, balance rows.** The money section's "upserted
-   per currency, never replaced as a set" and rule 4's "balances are
-   upserted" are incomplete: true by default, which is what the adapter
-   gets, but a snapshot marked complete replaces the set (item 7).
-
-10. **`reference/nautilus.md`, expiry.** "With the single exception of
-    binary-option expiry" is no longer true. `reconcile_option_deliveries`
-    settles open `CryptoOption` positions from
-    `ExecutionMassStatus::option_deliveries` through
-    `settlement::settle_option_delivery`, hard-gated to venue `DERIBIT` by
-    `option_expiration`. Effect on mogwai is still nil.
-
-11. **`reference/nautilus.md`, variation margin.** "No carrier at all, live
-    or backtest" is wrong. `MarginAccount` gained an option variation
-    ledger (`record_option_variation_fill`, `settle_option_variation`)
-    which books variation as cash and moves the clearing basis, and
-    `Portfolio` values futures-style options from it. It covers
-    futures-style options only, never `FuturesContract`, and is switched
-    on only by `initialize_option_variations` in the backtest exchange.
-
-12. **`reference/nautilus.md`, the backtest guard paragraph.**
-    `SimulatedExchange::add_instrument` now delegates to
-    `OrderMatchingEngine::validate_account_instrument` in the execution
-    crate. Same refused set, so only the location moves.
-
-13. **Version wording in adapter comments.** Every claim naming 0.68 still
-    holds at 0.69. Sweep "under nautilus 0.68" phrasings into "since 0.68"
-    where they describe something still true, so the next bump does not
-    owe the same sweep.
-
-## `notes/nautilus.md` status lines
-
-14. **Expiry entry:** add the Deribit option-delivery path beside the
-    binary-option one; dated futures are still untouched and no order is
-    cancelled.
-
-15. **Variation margin entry:** upstream now has the mechanism for
-    futures-style options in the backtest. The PR narrows to widening the
-    class gate to `FuturesContract` and giving the live path a way to
-    initialize the ledger and deliver `InstrumentCloseType::Settlement`
-    closes. `Settlement` alone is just an enum value and carries nothing.
-
-16. **Registration signal entry:** still open. `Cache::add_account` is
-    unchanged. Record that `PortfolioSnapshot.is_registration` is not a
-    substitute: it is a bus publish from `Portfolio::update_account`, only
-    when the host enables an equity curve, not a hook at cache insertion.
-
-17. **Feed gap and funding entries:** still open; restamp the status lines
-    against 0.69. The new `ExecutionEvent::Data(CustomData)` (venue account
-    operations) carries neither a stream hole nor a position-attributed
-    funding amount. `DataEvent`, `SystemEvent`, `PositionAdjustmentType`
-    and the `FundingSettlement` consumers are unchanged.
-
-18. **Corporate actions, `Equity` size fields, `TradesResponse` feed
-    identity:** unchanged at 0.69 (`equity.rs` and `futures_contract.rs`
-    have no diff); restamp only.
-
 ## Verified unchanged, no work
 
 Recorded so the next reader does not re-derive them. The risk engine (one
@@ -106,7 +47,7 @@ status aborting startup, `MarketToLimitOrder`, `OrderRejected`,
 `OrderFillVoided`, `CancelRejected`, `ModifyRejected`, `get_time_bar_bounds`,
 `LiveTimer`, `replace_existing_timer`, the `DataClient` trait, and the
 `docs/` pages' nautilus claims. Rules 1 to 3 and 5 to 11 of
-`reference/nautilus.md` hold as written apart from items 9 to 12.
+`reference/nautilus.md` hold at this pin.
 
 Breaking upstream changes that miss the adapter but reach hosts such as
 broadarrow: one `LiveNode` per process, `LiveNodeBuilder` timeout setters

@@ -82,8 +82,9 @@ variant_size_differences = "deny"
 # brackets and silently stops being a link. Nothing in this workspace detected
 # that: clippy never runs rustdoc, and the doc comments here carry a lot of
 # intra-doc references precisely because the reasoning is written next to the
-# code it constrains. The `rustdoc-links` script-check in `brokkr.toml` is what
-# runs rustdoc, since a lint nothing invokes is a lint that is off.
+# code it constrains. Nothing in `brokkr check` runs rustdoc, so these lints
+# are evaluated only by a `cargo doc` someone runs by hand; the script check
+# that used to run it in every check was removed for its build cost.
 broken_intra_doc_links = "deny"
 # `private_intra_doc_links` is deliberately left undenied. It fires on a public
 # item's doc linking a private one, and this tree does that everywhere on

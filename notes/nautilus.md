@@ -44,7 +44,7 @@ next bump.
   error from `mogwai-adapter` mentioning a feed gap or a refused frame as a
   reconcile-and-distrust-the-window signal.
 
-  Still open: `DataEvent` carries `Data`, `Response`, `RequestFailed`,
+  Still open at 0.69: `DataEvent` carries `Data`, `Response`, `RequestFailed`,
   `ResponseEnvelope` and two `defi`-gated variants, and none of them means a
   hole in the stream - the three correlated ones answer a request the host
   made, and a live stream gap answers none. The enumeration in
@@ -53,7 +53,8 @@ next bump.
   only system variants, and neither helps: both are about the socket itself,
   and this gap happens while the socket never breaks. Upstream's stale-feed and
   reconnect work is per adapter and internal to each, not a host-visible
-  signal.
+  signal. The new `ExecutionEvent::Data(CustomData)` carries venue account
+  operations, with no defined stream-gap signal.
 
 - **No registration signal at the account cache insertion boundary.**
   `await_account_registered` polls every 10 ms until nautilus's runner has
@@ -63,9 +64,12 @@ next bump.
   queues it. The PR: a signal at the cache insertion boundary. No adapter-side
   latch can substitute.
 
-  Still open: `Cache::add_account` writes the database, inserts into `accounts`
-  and indexes `venue_account`, then returns. There is no notify, no watch and
-  no subscriber hook on that path, so a waiter has nothing to sleep on.
+  Still open at 0.69. `Cache::add_account` writes the database, inserts into
+  `accounts` and indexes `venue_account`, then returns without notifying
+  waiters. `Portfolio::update_account` can publish a bus snapshot with
+  `PortfolioSnapshot.is_registration` when the host enables the equity curve.
+  Its timing and availability depend on portfolio processing, so it cannot
+  serve as a hook at cache insertion.
 
   The connection half of this is already closed and should not be re-filed:
   `wait_connected` sleeps on an adapter-owned notification with a 250 ms backstop
@@ -86,48 +90,46 @@ each one names.
   Every shipped perp adapter currently launders funding through an unattributed
   balance delta. The highest-value change in this list: it is additive, its
   shape is obvious - an `ExecutionEvent` variant plus a live emitter method -
-  and mogwai emitting it correctly is what makes the gap visible. Still open:
+  and mogwai emitting it correctly is what makes the gap visible. Still open
+  at 0.69:
   `FundingSettlement` is consumed only by the model and backtest crates (the
   message bus carries a `get_funding_settlement_topic` and nothing in the live
   or execution crates publishes to it), `ExecutionEvent` has no variant for it,
-  and `PositionAdjustmentType` has only `Commission` and `Funding`.
+  and `PositionAdjustmentType` has only `Commission` and `Funding`. The new
+  `ExecutionEvent::Data(CustomData)` has no position-attributed funding amount.
 
 - **Make expiry act on the live path.** `InstrumentClose` carrying a
   contract-expired reason already arrives; the machinery that cancels orders and
   closes positions is matching-engine-only. Dated futures are not honestly
   forward-testable until this exists.
 
-  Partly moved, but not for us. The live node subscribes every execution
-  client's venue to instrument closes, unless the client declares
-  `settles_contract_expirations`, and `settlement::settle_instrument_close` in
-  the execution engine acts on a `ContractExpired` close - but only for a
-  `BinaryOption`, settling its open positions at the close price. No order is
-  cancelled, and a `FuturesContract` is untouched, so dated futures are exactly
-  where they were. The shape the PR needs is in the tree, though: widening
-  that one class match, plus order cancellation, is a far smaller ask than the
-  entry originally described. And mogwai is owed its half regardless - the
-  adapter publishes no `InstrumentClose` at all.
+  Partly wired at 0.69. The live node subscribes to instrument closes unless
+  the client declares `settles_contract_expirations`.
+  `settlement::settle_instrument_close` acts on a `ContractExpired` close for
+  a `BinaryOption`, settling its open positions at the close price.
+  `reconcile_option_deliveries` settles open Deribit `CryptoOption` positions
+  from mass-status delivery evidence. Both paths leave orders and dated
+  futures untouched. The upstream work still owes dated futures settlement
+  and order cancellation. The mogwai adapter publishes no `InstrumentClose`.
 
-- **Variation margin settlement has no carrier.** Filed 2026-10-05. A futures
-  venue settles variation into cash daily and restates the position's cost
-  basis at the settlement price; nautilus can receive the cash half as an
-  `AccountState` but has nothing that moves its own position cost basis, so
-  `Portfolio::equity` on a margin account counts every settlement since the
-  last fill twice - once in the balance, once in unrealized PnL computed from
-  the original fill price. The PR: a position adjustment carrying a settlement
-  price, the sibling of the funding adjustment above and deliverable the same
-  way. Until then the mogwai-side choice is the owner decision filed in
-  `notes/todo.md`.
+- **Wire variation margin settlement for dated futures on the live path.**
+  Filed 2026-10-05. A futures venue settles variation into cash daily and
+  restates the clearing basis. Nautilus receives the cash half as an
+  `AccountState`. Without the basis reset, margin-account equity counts
+  each settlement twice, in the balance and in unrealized PnL from the fill
+  price. The mogwai-side choice remains in `notes/todo.md`.
 
-  Still open. `Position` can now restate its open average from a re-priced fill
-  (same trade id and client order id, new price), which is a correction of one
-  fill and not a settlement: it does not apply to the position as a whole and
-  does not book the cash. Do not mistake it for the carrier.
+  Narrowed at 0.69. The backtest exchange enables the `MarginAccount`
+  variation ledger for futures-style options. The upstream work is to
+  extend its class gate to `FuturesContract` and give the live path a way to
+  initialize the ledger and route closes carrying
+  `InstrumentCloseType::Settlement` into it. The enum value needs a live
+  dispatch path to move the basis or book cash.
 
 - **Corporate actions.** Genuinely new - no dividend or split type exists
   anywhere. Splits are the hard half, because they rewrite an open position's
   quantity and average price retroactively. Only needed when equities become
-  real. Still open: no dividend, split or corporate-action type exists under
+  real. Still open at 0.69: no dividend, split or corporate-action type exists under
   the model, execution or portfolio crates.
 
 - **`Equity` cannot express a fractional share.** Filed 2026-09-02. The
@@ -146,7 +148,7 @@ each one names.
   and normalizes quantity itself, so a preserved precision in `Params` would sit
   beside a wrong number rather than correct it.
 
-  Still open: the three methods are trait bodies on `Equity`.
+  Still open at 0.69: the three methods are trait bodies on `Equity`.
   `FuturesContract` has `size_increment`, `size_precision` and `multiplier`
   fields, but its constructor fixes size precision 0 and size increment 1 with
   no parameter and takes only the multiplier - which `convert` already guards
@@ -166,6 +168,6 @@ each one names.
   historical response carries no feed identity, so it cannot be attributed.
   Narrowed at 0.67: a window the adapter failed to retrieve is now a
   `DataRequestFailed` with a reason, so a failure no longer reads as sparsity.
-  Still open for the genuinely empty success: `TradesResponse` carries
+  Still open at 0.69 for the genuinely empty success: `TradesResponse` carries
   correlation id, client id, its instrument ids, the window and `params`, and
   nothing naming the feed or why the window is empty.
