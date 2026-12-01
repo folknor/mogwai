@@ -1002,8 +1002,10 @@ mod tests {
         );
     }
 
+    /// Compare the reported drain count for one and fifty identical probes
+    /// on the same symbol and span.
     #[test]
-    fn a_pass_costs_one_walk_per_symbol_not_per_order() {
+    fn identical_probes_report_the_same_drain_count_as_one_probe() {
         let to = TEST_ORIGIN + 100_000_000;
         let one = scan_triggers(
             &by_symbol(&profiles(), "BTCUSDT"),

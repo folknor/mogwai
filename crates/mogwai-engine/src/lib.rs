@@ -13851,11 +13851,9 @@ mod tests {
         );
     }
 
-    /// A closed position is stored with every field zero and is never removed
-    /// from the map, so for an inverse instrument the raw `unrealized` answers
-    /// `None` forever. `valuation_at` propagates a `None` to the whole account,
-    /// so one flat coin-margined row made the tick-resolution risk sweep
-    /// silently decline to value the account at all.
+    /// `apply_position` removes positions that close flat. Insert a flat
+    /// inverse row directly to check that valuation still succeeds when
+    /// such a row is present with zero entry and mark prices.
     #[test]
     fn a_flat_inverse_position_does_not_void_the_accounts_valuation() {
         let mut e = inverse_engine();

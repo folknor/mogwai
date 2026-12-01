@@ -652,6 +652,15 @@ classes.
   sets the mode once per run before any fill; the standalone setter does not
   say so or refuse a populated book.
 
+- **A refused `/ws` upgrade can leave a registry entry nothing collects.**
+  `ConnectionRegistry::incarnation` creates the account's entry as a side
+  effect, and the upgrade samples it before any refusal. The TTL reaper
+  iterates the run's accounts, not the registry, so an entry created for an
+  account id that never opened a ledger has no account to be collected
+  through and appears to live for the run. Found by reading; impact
+  unmeasured. Sample without creating, or have collection also sweep entries
+  with no account and no attendance.
+
 - **One residual divergence between the boat implementation and the glossary's
   Boat entry.** The two concrete divergences the cold review raised landed on
   2026-08-27: the owner discriminator left the boat key, so identical named
@@ -1052,16 +1061,16 @@ classes.
 
 ## Tests and tooling
 
-- **`a_flat_inverse_position_does_not_void_the_accounts_valuation` says flat
-  rows are never removed.** `apply_position` removes a row that closes flat,
-  so the test's doc comment states something the engine does not do. Reword
-  it to what the test actually pins.
+- **`sweep_pass_walks_only_the_new_span` checks a drain ceiling rather than
+  the span.** The second pass uses adjacent tape prints as bounds, but the
+  only assertion is `second.drained < 200`. That ceiling does not pin where
+  the read started or whether it reached the requested end.
 
-- **`a_pass_costs_one_walk_per_symbol_not_per_order` is weaker than its
-  name.** It compares only the `drained` counts the pass reports, so an
-  extra checkpoint restore or a second walk per symbol would leave it green.
-  Raised in the spar over mogwai#18. Either it gains an observable for walks
-  and restores, or its name and comment narrow to what it checks.
+- **`valuation_at` describes retained flat inverse rows without distinguishing
+  the historical behavior from current account updates.** The comment at the
+  unrealized contribution says flat rows were never removed. `apply_position`
+  now removes them on close, and the valuation test inserts its row directly.
+  Document why valuation handles a flat row independently of position cleanup.
 
 - **`arrival_screen_layer1_reproduces_the_committed_12a_generated_blocks`
   is red under the gate.** Seed 1's shipped `EventMarkov { switch_rate: 0.1 }`
