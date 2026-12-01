@@ -978,27 +978,39 @@ mod tests {
 
     #[test]
     fn sweep_pass_walks_only_the_new_span() {
-        // Pin both ends to real adjacent tape prints. This measures the delta
-        // span rather than assuming an arbitrary wall interval contains one.
-        let ticks = trades(TEST_ORIGIN, 4);
+        let ticks = trades(TEST_ORIGIN, 3);
+        let from = ticks[1].0;
+        let to = ticks[2].0;
+        // Read from before both passes to count the records in the second
+        // span independently of the fill scan's seek. Include the first
+        // record past the upper bound, which proves that bound was reached.
+        let mut river = tape(TEST_ORIGIN);
+        let mut expected_drained = 0;
+        loop {
+            let ts = river.next_record().expect("infinite generated tape").ts();
+            expected_drained += usize::from(ts > from);
+            if ts > to {
+                break;
+            }
+        }
         let first = scan_triggers(
             &by_symbol(&profiles(), "BTCUSDT"),
             &[scan("old", Side::Buy, Decimal::ONE, ticks[0].0)],
-            ticks[1].0,
+            from,
             &profiles(),
         )
         .expect("first pass");
         let second = scan_triggers(
             &by_symbol(&profiles(), "BTCUSDT"),
             &[scan("old", Side::Buy, Decimal::ONE, first.reached_ns)],
-            ticks[2].0,
+            to,
             &profiles(),
         )
         .expect("second pass");
-        assert!(
-            second.drained < 200,
-            "second pass drained {} ticks",
-            second.drained
+        assert_eq!(
+            (second.reached_ns, second.drained),
+            (to, expected_drained),
+            "second pass must drain exactly the new span and its lookahead"
         );
     }
 

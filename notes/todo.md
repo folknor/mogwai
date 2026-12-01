@@ -1068,17 +1068,6 @@ classes.
 
 ## Tests and tooling
 
-- **`sweep_pass_walks_only_the_new_span` checks a drain ceiling rather than
-  the span.** The second pass uses adjacent tape prints as bounds, but the
-  only assertion is `second.drained < 200`. That ceiling does not pin where
-  the read started or whether it reached the requested end.
-
-- **`valuation_at` describes retained flat inverse rows without distinguishing
-  the historical behavior from current account updates.** The comment at the
-  unrealized contribution says flat rows were never removed. `apply_position`
-  now removes them on close, and the valuation test inserts its row directly.
-  Document why valuation handles a flat row independently of position cleanup.
-
 - **`arrival_screen_layer1_reproduces_the_committed_12a_generated_blocks`
   is red under the gate.** Seed 1's shipped `EventMarkov { switch_rate: 0.1 }`
   projection refuses with `projected_child_inside_closed_halt_segment`, at

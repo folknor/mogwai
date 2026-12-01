@@ -1258,14 +1258,12 @@ impl Engine {
             // of its symbol - a fresh position is marked at its fill price
             // before any pass has marked it - so only an explicit override
             // displaces it.
-            // Through the same one expression the other unrealized readers use,
-            // in its checked form: a flat inverse row (stored with every field
-            // zero and never removed from the map) made the raw
-            // `InstrumentDef::unrealized` answer `None`, and this `?` turned
-            // that into a `None` for the whole account - the risk sweep silently
-            // declining to value an account that held one closed coin-margined
-            // position. `None` survives here for genuine overflow only, which is
-            // the case this function's refusal-to-answer contract is about.
+            // Flat rows used to stay in the map with zero entry and mark
+            // prices. Raw inverse arithmetic refused those prices, which
+            // made the risk sweep skip valuation for the entire account.
+            // apply_position now removes rows on a flat close. The checked
+            // helper still values a flat row as zero if one is present, so
+            // the contribution is defined independently of position cleanup.
             let mark_px = overridden(symbol).unwrap_or(position.mark_px);
             let contribution =
                 if matches!(def.class, mogwai_protocol::InstrumentClass::Equity { .. }) {
