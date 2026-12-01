@@ -609,40 +609,38 @@ classes.
 
 ## Venue and protocol
 
-- **A sweep pass mutates a ledger that froze or resumed under it.** Ledger
-  identity now keeps a pass off a replaced ledger, but not off the same
-  ledger changing attendance mid-pass: the pass checks `is_seated_on`, awaits
-  the engine lock, then applies; the ledger's last socket can leave (freeze)
-  or a returning one can resume and rebase in between, and the cancel-
-  unreadable phase can see an empty seat set after the attendance filter and
-  cancel resting orders on a ledger that froze meanwhile. Enforcing the
-  freeze contract at mutation time needs sweep application ordered against
-  freeze and resume on that ledger.
+- **Sweep evidence and the return from a freeze are not bounded by the ride
+  that earned them.** The sweep now re-reads attendance and seats in one
+  registry snapshot under the engine guard, so a ledger frozen at mutation
+  time is never swept and an empty seat set can no longer cancel a book. What
+  remains is one missing concept, an evidence boundary per ride and per hull:
+  (a) the first pass after a return sweeps from the boat's shared
+  `last_swept_ns`, which can predate the return, so funding and settlement
+  instants from the frozen interval reach the ledger; (b) the converse - a
+  ledger that froze while apply waited for its engine skips a funding or
+  settlement instant it was attended through, and the boat frontier never
+  re-offers it; (c) `BoatKey` does not distinguish a replacement hull, so the
+  scheduler can keep a dead hull and apply its evidence to the ledger riding
+  the new one; (d) the returning resume is still decided per connection at
+  commit and run relative to that binder's river and clock: a stalled owing
+  leg retires late and can cancel what another leg placed, an owing leg
+  evicted before binding leaves retirement undone, and `rebase_scans` puts
+  every river on the discharger's clock. Moving the obligation to the ledger
+  was sparred and refused: discharge by the first binder flattens a stalled
+  leg's river, and its clock makes a temporary frontier rewind final. (e) a
+  command dispatcher can take the engine after teardown removed the last
+  record and before `abort`, mutating a frozen book. All need per-ride
+  clocks and evidence bounds, not more gates on the current shape.
 
-- **Resume work is owned by whichever binder gets there, not by the ledger.**
-  The returning resume (`retire_off_river` plus rebase) is decided per
-  connection at commit (`resumed_from_freeze`) and run by that connection's
-  handler, relative to its own river. Two same-callsign legs on two rivers:
-  the owing one can stall before the engine work while the other binds and
-  trades, and the delayed retirement then cancels the other leg's orders; an
-  owing connection released or evicted before binding leaves the retirement
-  undone. Moving a boolean between connections is wrong (it is river-
-  relative). Needs a ledger-owned obligation that other binders wait on and
-  that only a successful engine transition discharges.
-
-- **A run ended by a terminating breach does not stop its listener.**
-  `Run::complete` from the sweep tells sockets and background tasks to stop,
-  but `serve.rs` drains the listener only on the deadline task's `stop_tx`,
-  a signal or a fault, so a breach-completed run with no deadline keeps
-  accepting upgrades. The shutdown future should also wake on completion.
-
-- **A first mint by `POST /accounts` during a `/ws` reservation is not
-  refused.** `/ws` checks the unopened terms and reserves, then awaits
-  placement; `POST /accounts` can open the account with custom terms in that
-  window (`ensure` leaves the identity alone under a pending reservation, so
-  the admission's own mint can still commit), and the claim reuses the newly
-  opened ledger the checks never saw. Needs opening to be excluded by a
-  pending reservation, or the admission to revalidate the ledger it claims.
+- **A completed run still finishes admissions and can lose its liquidation
+  batch.** Completion now stops the accept loop, but an upgrade already past
+  acceptance - in placement or in its tail - still claims, may reset or
+  evict, and returns a 101 after a breach completed the run; and with an
+  execution delay armed, the socket's completion branch aborts the exec pump
+  before the terminating breach's liquidation batch leaves it, so the
+  consumer sees `RunComplete` without the flatten. Needs post-completion
+  mutation fenced at the mutation boundary and the terminating batch ordered
+  before the terminal frame.
 
 - **A minted hedging position id can exceed the echo cap.** The engine mints
   `{symbol}-{n}-{namespace}`, up to 32 + 1 + 20 + 1 + 13 = 67 bytes, while

@@ -352,10 +352,22 @@ async fn serve_async(
     // The run, kept past `with_state` below, for `serve_until_drained`'s
     // passenger wait.
     let passengers = Arc::clone(&state.run);
-    let (fault_shutdown_tx, mut fault_shutdown_rx) = tokio::sync::oneshot::channel();
+    // The fault is recorded here, by the forwarding thread, before the
+    // shutdown trigger is woken, rather than by the trigger when it wins its
+    // select. A fault that arrives after another cause has already started the
+    // drain - an upgrade still in flight when a breach completed the run,
+    // failing its materialization - then still reaches the exit status, where
+    // a trigger that had already returned would have dropped it and let a
+    // successful drain exit zero.
+    let terminal_fault = Arc::new(std::sync::Mutex::new(None));
+    let recorded_fault = Arc::clone(&terminal_fault);
+    let (fault_shutdown_tx, mut fault_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     std::thread::spawn(move || {
         if let Ok(fault) = fault_rx.recv() {
-            let _shutdown_receiver_gone = fault_shutdown_tx.send(fault);
+            *recorded_fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fault);
+            let _shutdown_receiver_gone = fault_shutdown_tx.send(());
         }
     });
     let app = Router::new()
@@ -437,20 +449,27 @@ async fn serve_async(
         stdout.flush()?;
     }
     tracing::info!(%bound_addr, "mogwai listening");
-    // The deadline task announces completion on every open socket and only
-    // then stops the accept loop, so no connection is accepted after the
-    // announcement it would never see. Without a declared duration there is no
-    // deadline and the only way out is a signal.
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-    // Without a deadline the sender is parked here rather than dropped: a
-    // dropped sender makes `changed()` resolve immediately, which would shut an
-    // indefinite run down the instant it started serving.
-    // Set by the deadline task and read by `serve_until_drained`: a planned
-    // completion owes its announcement to every open socket, a signal does not.
+    // Whatever completes the run stops the accept loop: the deadline task, or
+    // a terminating breach on the run's only ledger, published by the sweep
+    // through `Run::complete_if_sole`. The trigger below waits on the run's own
+    // completion watch rather than on a signal only the deadline task could
+    // send, which is what left a breach-completed run with no declared
+    // duration announcing `RunComplete` on every socket while its listener
+    // went on accepting upgrades. Every socket observes the same watch, so the
+    // announcement and the stop are one publication. Without a declared
+    // duration and without a breach the only way out is a signal.
+    //
+    // Set by the trigger when completion is what fired it, and read by
+    // `serve_until_drained`: a completion owes its announcement to every open
+    // socket, a signal or a fault does not. Recorded as the cause that won
+    // rather than read back from the watch, because a completion published
+    // after a signal or fault already fired the trigger must not make that
+    // shutdown wait on passengers nothing has told to end.
     let planned_completion = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let deadline_completion = Arc::clone(&planned_completion);
-    let _stop_tx_parked = match completing_run.deadline_ns {
-        Some(deadline_ns) => {
+    let completion_fired = Arc::clone(&planned_completion);
+    let mut completion = completing_run.completion();
+    if let Some(deadline_ns) = completing_run.deadline_ns {
+        {
             // Slept to an instant, not for a span. `sim` is anchored at
             // `build_run_clock(&cfg, now_ns())`, taken right after warmup, and
             // everything between that anchor and here - boat placement, the
@@ -489,26 +508,27 @@ async fn serve_async(
                     tokio::time::sleep(wait).await;
                 }
                 let sim_now = sim.sim_ns(now_ns());
+                // First wins: a breach may already have completed the run, in
+                // which case this publishes nothing and the trigger has
+                // already fired on that publication.
                 completing_run.complete(sim_now, sim_now.saturating_sub(completing_run.started_ns));
-                deadline_completion.store(true, std::sync::atomic::Ordering::Release);
-                stop_tx.send(true).ok();
             });
-            None
         }
-        None => Some(stop_tx),
-    };
-    let terminal_fault = Arc::new(std::sync::Mutex::new(None));
-    let terminal_fault_for_shutdown = Arc::clone(&terminal_fault);
+    }
     let drain = serve_until_drained(listener, app, passengers, planned_completion, async move {
         tokio::select! {
-            // A signal means the launcher ended the run, not that its declared
-            // simulated duration completed. Do not publish a false RunComplete.
+            // Biased, fault first: a fault and a completion ready together
+            // exit nonzero, because the fault is the truer account of the run.
+            biased;
+            _ = &mut fault_shutdown_rx => {},
+            // A signal means the launcher ended the run, not that it
+            // completed. Do not publish a false RunComplete.
             _ = shutdown_signal() => {},
-            _ = stop_rx.changed() => {},
-            received = &mut fault_shutdown_rx => {
-                *terminal_fault_for_shutdown
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = received.ok();
+            // `wait_for` rather than `changed`: a completion published before
+            // this receiver was first polled is already the current value,
+            // and `changed` would wait past it forever.
+            _ = completion.wait_for(Option::is_some) => {
+                completion_fired.store(true, std::sync::atomic::Ordering::Release);
             },
         }
     })

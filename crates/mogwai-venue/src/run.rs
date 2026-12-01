@@ -192,6 +192,13 @@ impl Account {
 
     /// Whether this ledger is riding `key`, derived from the connections
     /// committed onto it. Ledger-scoped for the reason `is_frozen` is.
+    /// The boats this ledger rides, or `None` while it is frozen, from one
+    /// registry snapshot. See `ConnectionRegistry::awake_seats`.
+    pub(crate) fn awake_seats(&self) -> Option<Vec<crate::boatyard::BoatKey>> {
+        self.registry
+            .awake_seats(self.account_id.as_str(), self.ledger)
+    }
+
     pub(crate) fn is_seated_on(&self, key: &crate::boatyard::BoatKey) -> bool {
         self.registry
             .is_seated_on(self.account_id.as_str(), self.ledger, key)
@@ -1542,6 +1549,18 @@ impl Run {
                 policy_currency: policy_currency.clone(),
             });
         }
+        // The registry's half of the mint, taken after the last refusal above
+        // and before anything below, all of which is infallible. It refuses
+        // while an upgrade holds this account reserved: that admission decided
+        // its funding, policy and reset against the terms of an account
+        // nobody had opened, and minting custom terms underneath it would hand
+        // it a ledger none of its checks saw. Otherwise it moves the identity,
+        // so an upgrade that sampled before this instant is refused at its
+        // reservation; one sampling after it reads the accounts map, which
+        // this lock holds until the insert below.
+        if !self.registry.open(account_id.as_str()) {
+            return Err(AccountRefusal::AdmissionPending);
+        }
         let opening = opening_equity(&balances, &policy);
         let namespace = self.ledger_namespace();
         let mut engine =
@@ -1587,7 +1606,6 @@ impl Run {
             modify_ack_ms: AtomicU64::new(0),
             cancel_ack_ms: AtomicU64::new(0),
         });
-        self.registry.ensure(account_id.as_str());
         arms.all.open_transport(&opened);
         if let Some(pending) = &pending {
             pending.open_transport(&opened);
@@ -2045,8 +2063,9 @@ impl Run {
         source::TAPE_ORIGIN_NS
     }
 
-    /// Announces the one planned terminal transition.  Receivers get the
-    /// simulated instant and elapsed duration before the listener is drained.
+    /// Announces the one planned terminal transition. Receivers get the
+    /// simulated instant and elapsed duration, and the publication is also
+    /// what stops `serve`'s accept loop, whichever caller made it.
     ///
     /// First wins: the deadline and a terminating breach can both reach this,
     /// and the pair a receiver already read must not be overwritten by the
@@ -2181,6 +2200,10 @@ pub(crate) enum AccountRefusal {
     /// Something already trades under this id. Never a reset: see
     /// `Run::open_account`.
     AlreadyOpen,
+    /// A `/ws` upgrade holds this unopened account reserved and will mint it
+    /// on the default terms its checks were taken against. Retryable, and the
+    /// retry will usually find the account open.
+    AdmissionPending,
     /// A policy name neither the operator nor this build has. Refused rather
     /// than falling through to unpoliced, which would be a run that believes it
     /// is enforced and is not.
@@ -2199,6 +2222,10 @@ impl std::fmt::Display for AccountRefusal {
             Self::AlreadyOpen => f.write_str(
                 "this account is already open; an account outlives its connections, so it is \
                  never re-opened with new terms - name a different account id for a fresh ledger",
+            ),
+            Self::AdmissionPending => f.write_str(
+                "a websocket upgrade is admitting this account on the default terms right now, so \
+                 it cannot be opened with these; retry, and expect the account to be open by then",
             ),
             Self::UnknownPolicy { name } => write!(
                 f,

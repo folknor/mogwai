@@ -140,19 +140,28 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                 .into_iter()
                 .filter(|account_state| !account_state.is_frozen())
                 .collect();
-            // Every boat placed right now, re-read after the freeze filter above
-            // rather than reused from `next_due`. An upgrade places its boat
-            // before it attaches the connection, so an account observed attached
-            // here has its boat in this list; `next_due` was sampled before the
-            // pass slept and can be missing a boat boarded during that sleep,
-            // which would make the cancellation below fire on an account that
-            // had only just sat down.
-            let placed = sweep.run.boatyard.boats();
             let mut scans: Vec<(usize, PendingScan)> = Vec::new();
             let mut mark_symbols = Vec::new();
             let venue_now = sim_now_ns(sweep.run.sim);
+            // Which of the filtered accounts this pass actually gathered. One
+            // found frozen once its engine guard was held contributed no scans
+            // and no mark symbols, so it is not applied either: applying it
+            // after a return would book a pass against marks never asked for
+            // on its behalf.
+            let mut gathered = vec![false; attached_accounts.len()];
             for (index, account_state) in attached_accounts.iter().enumerate() {
                 let mut engine = account_state.engine.lock().await;
+                // Attendance and seats re-read under the engine guard, in one
+                // registry snapshot. The filter above is a cheap prefilter
+                // taken before any guard, and the ledger can freeze between
+                // it and here; the freeze contract binds at the instant of
+                // mutation, so this is the answer the mutation below is
+                // ordered at. Engine then registry is the one nesting the
+                // registry permits - see its module docs.
+                let Some(seats) = account_state.awake_seats() else {
+                    continue;
+                };
+                gathered[index] = true;
                 // What this account's own cursors are actually reading right
                 // now. Its order outside this set rests on a river no cursor of
                 // its own reads: the sweep decides a scan only for an account
@@ -169,10 +178,7 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                 // two accounts ride different symbols or one river at two
                 // cadences. A frozen account is not in this loop at all, and its
                 // book survives for the socket that returns to it.
-                let readable = readable_symbols(
-                    placed.iter().map(|boat| (boat.symbol(), boat.key())),
-                    |key| account_state.is_seated_on(key),
-                );
+                let readable = readable_symbols(&seats);
                 // Stamped on the venue clock, which is the only one that
                 // answers here: the order being cancelled is on a river with no
                 // boat, so there is no river clock to date it by.
@@ -527,10 +533,25 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     )]
                 });
                 for (index, account_state) in attached_accounts.iter().enumerate() {
-                    if !account_state.is_seated_on(&boat_key) {
+                    if !gathered[index] || !account_state.is_seated_on(&boat_key) {
                         continue;
                     }
                     let mut engine = account_state.engine.lock().await;
+                    // Re-asked under the guard. The check above is taken
+                    // before the await, and the ledger can freeze while this
+                    // pass waits for its engine: a frozen ledger is not
+                    // marked, funded, settled or judged, so it is skipped
+                    // here rather than mutated. What that costs is stated
+                    // rather than hidden - a funding or settlement instant
+                    // the ledger was attended through is not booked if it
+                    // froze before this guard was held, because the boat's
+                    // frontier has already moved past it.
+                    if !account_state
+                        .awake_seats()
+                        .is_some_and(|seats| seats.contains(&boat_key))
+                    {
+                        continue;
+                    }
                     let (events, emitted, originated) = apply_engine_pass_on_clock(
                         &mut engine,
                         &results[index],
@@ -1211,13 +1232,17 @@ fn refuse(
     )
 }
 
-fn readable_symbols<'a>(
-    boats: impl Iterator<Item = (&'a str, crate::boatyard::BoatKey)>,
-    mut is_seated_on: impl FnMut(&crate::boatyard::BoatKey) -> bool,
-) -> Vec<mogwai_protocol::Symbol> {
-    let mut readable: Vec<_> = boats
-        .filter(|(_, key)| is_seated_on(key))
-        .map(|(symbol, _)| mogwai_protocol::Symbol::from(symbol))
+/// The symbols a ledger's own seats read, from the one snapshot
+/// `Account::awake_seats` took.
+///
+/// Derived from the seats alone, never intersected with a separately sampled
+/// list of placed boats: a seat committed onto a boat placed after that list
+/// was taken would be missing from the intersection, and the empty answer
+/// would cancel every order of the account that had just sat down.
+fn readable_symbols(seats: &[crate::boatyard::BoatKey]) -> Vec<mogwai_protocol::Symbol> {
+    let mut readable: Vec<_> = seats
+        .iter()
+        .map(|key| mogwai_protocol::Symbol::from(key.river().symbol()))
         .collect();
     readable.sort();
     readable.dedup();
@@ -1235,16 +1260,38 @@ mod tests {
     use rust_decimal::Decimal;
 
     #[test]
-    fn readable_is_scoped_to_the_account_seated_on_the_boat() {
+    fn readable_is_the_symbols_of_the_ledgers_own_seats() {
         let run = crate::run::test_run();
         let btc = run.rivers.test_key("BTCUSDT");
-        let btc_boat = crate::boatyard::BoatKey::new(btc.clone(), 1.0).unwrap();
-        let mnq_boat = crate::boatyard::BoatKey::new(btc, 2.0).unwrap();
-        let readable = readable_symbols(
-            [("BTCUSDT", btc_boat.clone()), ("MNQ", mnq_boat)].into_iter(),
-            |key| key == &btc_boat,
-        );
+        // Two seats on one river at two cadences name one symbol once.
+        let slow = crate::boatyard::BoatKey::new(btc.clone(), 1.0).unwrap();
+        let fast = crate::boatyard::BoatKey::new(btc, 2.0).unwrap();
+        let readable = readable_symbols(&[slow, fast]);
         assert_eq!(readable, vec![mogwai_protocol::Symbol::from("BTCUSDT")]);
+        assert!(readable_symbols(&[]).is_empty());
+    }
+
+    /// The gather phase's snapshot: a ledger whose last connection left reads
+    /// as frozen, never as attended and seated on nothing. The two-snapshot
+    /// shape it replaced - `is_frozen`, then `is_seated_on` per boat - could
+    /// answer the second way when the release landed between them, and the
+    /// sweep then cancelled the whole book as unreadable.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ledger_whose_last_connection_left_reads_frozen_not_unseated() {
+        let run = crate::run::test_run();
+        let id = AccountId::parse("MOGWAI-001").unwrap();
+        let (_attach, conn) = crate::run::admit_for_test(&run, &id, None);
+        let (lanes, _rx) = ExecLanes::detached_as(conn.connection_id);
+        let bound = run
+            .bind_lanes(lanes, "MOGWAI-001", None)
+            .expect("a committed connection binds");
+        let account = run.account(&id);
+        assert!(
+            account.awake_seats().is_some(),
+            "a reading connection must leave the ledger awake, or the assertion below proves nothing"
+        );
+        run.release_lanes("MOGWAI-001", bound);
+        assert_eq!(account.awake_seats(), None);
     }
 
     /// A terminating breach ends the run only when the run holds one ledger,

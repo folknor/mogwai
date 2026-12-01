@@ -97,6 +97,12 @@ the venue actually sends:
   ledger`. Re-opening is ambiguous between starting a fresh experiment and
   re-sending a config after a reconnect, and the second reading would wipe a
   live position book.
+- `409 a websocket upgrade is admitting this account on the default terms right
+  now, ...`. A `/ws` upgrade naming this unopened account has already decided
+  its funding and policy checks against the default terms, and opening it with
+  other terms underneath that upgrade would hand it a ledger none of its checks
+  saw. Retryable; the retry usually finds the account open and answers the
+  `409` above. Open an account before any socket names it.
 
 An account opened this way and never connected to is unattended like any other,
 which means it is frozen from the moment it is created and is collectable once

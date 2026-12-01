@@ -361,8 +361,9 @@ field because one ledger carries one cadence per river, so the symbol already
 names the seat. An account seated nowhere reports an empty list.
 
 A port identifies nothing over time. It is ephemeral, and this venue frees it
-before it exits: a declared completion stops the accept loop first, then drains
-live passengers for up to the shutdown grace, so the address is available while
+before it exits: a completion - the declared duration elapsing, or a
+terminating breach on the run's only account - stops the accept loop first, then
+drains live passengers for up to the shutdown grace, so the address is available while
 the process is still alive. A consumer watching for child exit sees nothing
 during that window, and a consumer that only knows where to dial cannot tell its
 own run from whatever answers there next.
@@ -372,10 +373,12 @@ upgraded connection stops being an HTTP connection at the 101, so a venue that
 waited only on its accept loop would consider itself drained while passengers were
 still mid-frame - and it did, which is how a completed run's `RunComplete` and
 its WS 1000 close went missing on a loaded host, leaving the peer with a reset
-instead of an announcement. A declared completion now waits for the passengers
+instead of an announcement. A completion now waits for the passengers
 themselves, inside the same grace.
 
-A signal does not, and that is the deliberate difference. A signal means the
+A signal or a fault does not, and that is the deliberate difference. A fault
+wins over a completion that is ready at the same moment, and a fault that
+arrives while a completion is already draining still makes the exit nonzero. A signal means the
 launcher ended the run rather than the run completing, so no `RunComplete` is
 published and nothing tells a passenger to end; waiting for one would idle out
 the whole grace on any venue with a socket attached. A signalled venue takes its

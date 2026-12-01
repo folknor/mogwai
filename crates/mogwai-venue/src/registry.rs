@@ -93,8 +93,13 @@
 //!
 //! The one hard rule, which is what keeps the lock graph flat: **no guard from
 //! this module survives an await, a placement, an engine acquisition, a lane
-//! send, or a ticket drop.** The registry mutex and the engine's async mutex
-//! never nest in either direction. Displaced lanes are handed back out of the
+//! send, or a ticket drop.** So the registry mutex is never held while an
+//! engine is acquired. The other direction is permitted and used: the sweep
+//! asks `ConnectionRegistry::awake_seats` while holding a ledger's engine
+//! guard, because the freeze contract binds at the instant of mutation and
+//! only a snapshot taken under that guard is ordered against it. A sync guard
+//! cannot be held across the await an engine acquisition is, so the two
+//! orders cannot meet and the graph stays acyclic. Displaced lanes are handed back out of the
 //! commit and closed by the caller after the lock is released, so a destructor
 //! cannot reach back in.
 
@@ -860,6 +865,36 @@ impl ConnectionRegistry {
         }
     }
 
+    /// The registry half of `POST /accounts`: mint this id, or answer `false`
+    /// because an admission holds it reserved.
+    ///
+    /// `ensure` cannot make this distinction, because it serves both mint
+    /// sites and an admission's own mint runs under its own reservation. A
+    /// consumer's open is never that admission, so it is refused outright
+    /// rather than slipped under somebody else's reservation: the admission's
+    /// funding, policy and reset checks were taken against the default terms,
+    /// and its claim would otherwise reuse a ledger opened on custom terms
+    /// none of them saw. A successful open always moves the identity, so a
+    /// sample taken before it is refused at `reserve`, and restarts the freeze
+    /// clock, so the ledger does not inherit a placeholder's age.
+    #[must_use]
+    pub(crate) fn open(&self, account_id: &str) -> bool {
+        let fresh = self.fresh_incarnation();
+        let mut entries = self.locked();
+        let entry = entries
+            .entry(account_id.to_owned())
+            .or_insert_with(|| AccountEntry::new(fresh, true));
+        if entry.pending.is_some() {
+            return false;
+        }
+        entry.minted = true;
+        entry.incarnation = self.fresh_incarnation();
+        if !entry.attended() {
+            entry.frozen_since = Some(Instant::now());
+        }
+        true
+    }
+
     /// Which ledger this account currently holds.
     ///
     /// Sampled by an admission before it reads the ledger, and handed back to
@@ -903,6 +938,32 @@ impl ConnectionRegistry {
     /// Scoped to the ledger for the same reason `is_seated_on` is: a sweep
     /// holding a replaced ledger must find it frozen, not borrow the
     /// attendance of the successor that now wears its name.
+    /// The boats `ledger` rides, or `None` while it is frozen - both answered
+    /// from one snapshot of the connection table.
+    ///
+    /// Asking `is_frozen` and then `is_seated_on` takes two snapshots, and a
+    /// last connection leaving between them reads as an attended ledger seated
+    /// on nothing: the sweep then judged every resting order unreadable and
+    /// cancelled the whole book of a ledger that had just frozen. One
+    /// acquisition cannot disagree with itself. The sweep asks this while
+    /// holding the ledger's engine guard, so the answer is the state its
+    /// mutation is ordered at.
+    pub(crate) fn awake_seats(&self, account_id: &str, ledger: u64) -> Option<Vec<BoatKey>> {
+        let entries = self.locked();
+        let entry = entries.get(account_id)?;
+        if !entry.attends(ledger) {
+            return None;
+        }
+        Some(
+            entry
+                .connections
+                .iter()
+                .filter(|conn| conn.ledger == ledger)
+                .filter_map(|conn| conn.ride.clone())
+                .collect(),
+        )
+    }
+
     pub(crate) fn is_frozen(&self, account_id: &str, ledger: u64) -> bool {
         let entries = self.locked();
         entries
@@ -1432,6 +1493,30 @@ mod tests {
         let mut reservation = registry.reserve("B", None, seat(), false, fresh).unwrap();
         registry.ensure("B");
         assert!(registry.commit(&mut reservation, 0, None, true).is_some());
+    }
+
+    /// A consumer's open is never the reserving admission's own mint, so it
+    /// is refused under a pending reservation instead of slipping a ledger
+    /// on other terms beneath the checks that admission already took; and an
+    /// open the reservation did not see moves the identity it sampled.
+    #[test]
+    fn an_open_under_a_pending_reservation_is_refused() {
+        let registry = ConnectionRegistry::new();
+        let observed = registry.incarnation("A");
+        let mut reservation = registry
+            .reserve("A", None, seat(), false, observed)
+            .unwrap();
+        assert!(!registry.open("A"));
+        assert!(
+            registry.commit(&mut reservation, 0, None, true).is_some(),
+            "the refused open must leave the reserving admission's identity alone"
+        );
+        let before = registry.incarnation("B");
+        assert!(registry.open("B"));
+        assert!(matches!(
+            registry.reserve("B", None, seat(), false, before),
+            Err(AdmissionRefusal::LedgerMoved)
+        ));
     }
 
     /// A connection displaced between its commit and its bind has no record

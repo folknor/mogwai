@@ -224,7 +224,8 @@ load-bearing rather than conventional:
    to stderr by design, a pipe holds about 64 KiB, and a full pipe blocks the
    writer - so a capture nobody reads wedges the venue mid-run, which at the
    socket is indistinguishable from a hang.
-4. On `RunComplete` the venue exits 0 by itself; otherwise terminate it.
+4. On `RunComplete` - the declared duration, or a terminating breach on the
+   only account - the venue exits 0 by itself; otherwise terminate it.
 
 "Direct child" is load-bearing rather than stylistic: the venue arms
 `PR_SET_PDEATHSIG` against its immediate parent, so a shell, a `cargo run`, or a
