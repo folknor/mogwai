@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Compiling out the five heavy walks (see the note below) strands the helpers
-// only they reach - `measure`, `measure_session_curves`,
+// only they reach - `measure`, `measure_session_weeks`,
 // `windowed_latent_returns` and the two result structs. They stay compiled in
 // that shape, which is exactly what keeps the instrumented sweep a real build
 // check of this file rather than a hole in it; they are simply unreachable, so
@@ -3074,12 +3074,16 @@ fn assert_dwell_is_bounded(measured: &Dwell, scalars: &GeneratorScalars, fp: &Fi
 // from a weekday; halving the draw halves the span to two weeks, which does not
 // fail sooner, it passes on less evidence. The harness steps whole parents
 // and reads no record, so what is left is parent resolution itself, which
-// resolves a placed sweep without laying its children out.
+// resolves a placed sweep without laying its children out. The evidence is
+// therefore kept and the walk split instead: `measure_session_weeks` walks
+// five independent whole weeks on five threads and holds the pooled count to
+// the `SESSION_DRAW` floor, because the one serial walk took about 21 s in a
+// dev build, past the test runner's fixed 20 s per-test ceiling.
 //
-// A 15M-parent-event walk: see the heavy-walk cfg note at the top of this file.
+// A heavy walk: see the heavy-walk cfg note at the top of this file.
 #[test]
 #[cfg(not(feature = "hotpath"))]
-#[ignore = "walks 15M parent events, about 30 simulated days, in about 21 s in a dev build; kept out of the fast lane, run by the full gate"]
+#[ignore = "walks five simulated weeks, at least 15M parent events, on five threads; kept out of the fast lane, run by the full gate"]
 fn session_modulation_reproduces_curves() {
     assert_eq!(utc_hour_dow(0), (0, 4));
     assert_eq!(utc_hour_dow(1_700_000_000_000_000_000), (22, 2));
@@ -3087,8 +3091,7 @@ fn session_modulation_reproduces_curves() {
 
     let fp = Fingerprint::from_repo_json();
     let scalars = GeneratorScalars::xbtusd_anchor(&fp);
-    let mut src = GeneratedSource::new(scalars, 42, SESSION_START_TS, &fp, None);
-    let measured = measure_session_curves(&mut src, SESSION_DRAW);
+    let measured = measure_session_weeks(&scalars, &fp);
 
     for h in 0..24 {
         assert_near(
@@ -4017,31 +4020,131 @@ fn measure_session_curves(src: &mut GeneratedSource, draw: usize) -> SessionCurv
     }))
 }
 
-/// The curves from each parent's (UTC hour, day of week, latent mid after
-/// resolution), in walk order.
-fn session_curves_from(points: impl Iterator<Item = (usize, usize, f64)>) -> SessionCurves {
-    let mut hour_count = [0_u64; 24];
-    let mut abs_ret_hour: [Vec<f64>; 24] = std::array::from_fn(|_| Vec::new());
-    let mut dow_count = [0_u64; 7];
-    let mut prev_price: Option<f64> = None;
+/// Whole weeks walked by `measure_session_weeks`, one shard each.
+const SESSION_WEEKS: u64 = 5;
+const NS_PER_WEEK: u64 = 7 * 24 * NS_PER_HOUR;
 
-    for (hour, dow, price) in points {
-        hour_count[hour] += 1;
-        dow_count[dow] += 1;
+/// The session curves over `SESSION_WEEKS` independent whole-week walks, one
+/// thread each: shard `k` is seed `42 + k` placed `k` weeks after
+/// `SESSION_START_TS`, and walks until its first parent at or past the end of
+/// its week, which is excluded. Whole weeks give every hour and weekday equal
+/// exposure, so the day-of-week shares carry no partial-week bias; the tallies
+/// are pooled before any share, median or ratio is taken, so the estimator is
+/// `session_curves_from`'s. Each shard starts fresh, so its first return is
+/// dropped like the walk's first, and its startup transient (GARCH persistence
+/// near 0.999, about a thousand parents) is negligible against millions.
+///
+/// Sharded because the single serial walk this replaced took about 21 s in a
+/// dev build, past the test runner's fixed 20 s per-test ceiling. Each shard
+/// fails rather than spins if it cannot finish its week inside twice its
+/// expected parent count, and the pooled count is held to `SESSION_DRAW`, so a
+/// cadence regression cannot pass the normalized curves on thin evidence.
+fn measure_session_weeks(scalars: &GeneratorScalars, fp: &Fingerprint) -> SessionCurves {
+    let cap = 2 * SESSION_DRAW as u64 / SESSION_WEEKS;
+    let tallies: Vec<SessionTally> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..SESSION_WEEKS)
+            .map(|k| {
+                scope.spawn(move || {
+                    let start = SESSION_START_TS + k * NS_PER_WEEK;
+                    let end = start + NS_PER_WEEK;
+                    let mut src = GeneratedSource::new(scalars.clone(), 42 + k, start, fp, None);
+                    assert_placed(&src);
+                    let mut tally = SessionTally::default();
+                    for _ in 0..cap {
+                        let parent = src.advance_parent().expect("unbounded generated source");
+                        if parent.parent_ts_ns >= end {
+                            return tally;
+                        }
+                        let (hour, dow) = utc_hour_dow(parent.parent_ts_ns);
+                        tally.add(hour, dow, src.vol.mid);
+                    }
+                    panic!("shard {k} did not finish its week inside {cap} parents");
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("session shard panicked"))
+            .collect()
+    });
+    let mut pooled = SessionTally::default();
+    for tally in tallies {
+        pooled.merge(tally);
+    }
+    let parents = pooled.hour_count.iter().sum::<u64>();
+    assert!(
+        parents >= SESSION_DRAW as u64,
+        "{parents} parents over {SESSION_WEEKS} weeks, under the {SESSION_DRAW} evidence floor"
+    );
+    pooled.finish()
+}
+
+/// Per-hour and per-weekday tallies of one walk, poolable across walks.
+#[derive(Default)]
+struct SessionTally {
+    hour_count: [u64; 24],
+    abs_ret_hour: [Vec<f64>; 24],
+    dow_count: [u64; 7],
+    prev_price: Option<f64>,
+}
+
+impl SessionTally {
+    fn add(&mut self, hour: usize, dow: usize, price: f64) {
+        self.hour_count[hour] += 1;
+        self.dow_count[dow] += 1;
 
         // Session volatility modulates the one latent update made for each
         // parent event. Child sweep geometry is execution microstructure, so
         // measuring the final child would mix level count into this curve.
-        if let Some(prev) = prev_price {
+        if let Some(prev) = self.prev_price {
             // Absolute latent return, for the median scale below. Latent
             // mids are continuous, so no tick-grid zero atom threatens the
             // median here (unlike observed quote mids, where the protocol-11
             // estimator must include the zero mass differently).
-            abs_ret_hour[hour].push((price / prev).ln().abs());
+            self.abs_ret_hour[hour].push((price / prev).ln().abs());
         }
-        prev_price = Some(price);
+        self.prev_price = Some(price);
     }
 
+    /// Pools another walk's tallies. Its returns stay its own: no return is
+    /// formed across the two walks.
+    fn merge(&mut self, other: SessionTally) {
+        for (h, returns) in other.abs_ret_hour.into_iter().enumerate() {
+            self.hour_count[h] += other.hour_count[h];
+            self.abs_ret_hour[h].extend(returns);
+        }
+        for d in 0..7 {
+            self.dow_count[d] += other.dow_count[d];
+        }
+        self.prev_price = None;
+    }
+
+    fn finish(self) -> SessionCurves {
+        let SessionTally {
+            hour_count,
+            mut abs_ret_hour,
+            dow_count,
+            ..
+        } = self;
+        session_curves_finish(&hour_count, &mut abs_ret_hour, &dow_count)
+    }
+}
+
+/// The curves from each parent's (UTC hour, day of week, latent mid after
+/// resolution), in walk order.
+fn session_curves_from(points: impl Iterator<Item = (usize, usize, f64)>) -> SessionCurves {
+    let mut tally = SessionTally::default();
+    for (hour, dow, price) in points {
+        tally.add(hour, dow, price);
+    }
+    tally.finish()
+}
+
+fn session_curves_finish(
+    hour_count: &[u64; 24],
+    abs_ret_hour: &mut [Vec<f64>; 24],
+    dow_count: &[u64; 7],
+) -> SessionCurves {
     let total_hour = hour_count.iter().sum::<u64>() as f64;
     let total_dow = dow_count.iter().sum::<u64>() as f64;
     let mut intensity_hour = [0.0; 24];

@@ -3389,8 +3389,8 @@ fn trade_window_paged(
 /// The three-row page is what makes this bite. It forces thousands of cursor
 /// advances over a window a real page swallows whole, so a cursor that drops or
 /// duplicates a row at a page boundary shows up here where `MAX_HISTORY_LIMIT`
-/// would never exercise the loop at all - measured, dropping the boundary row
-/// turned 13780 prints into 9187.
+/// would never exercise the loop at all - measured on the sixty-second window,
+/// dropping the boundary row turned 6128 prints into 4086.
 ///
 /// What this does not cover, stated because a green test is otherwise read as
 /// covering everything: the colliding half of the cursor rule. `trade_window`
@@ -3404,14 +3404,18 @@ fn trade_window_paged(
 #[ignore = "binds a loopback listener"]
 fn a_paged_tape_window_equals_the_same_window_read_in_one_query() {
     let venue = spawn(&["--config", &fast_config()]);
-    // The venue clock, not a boat's: nothing has connected, so no boat is
-    // placed, and this is only a window bound rather than a claim about who
-    // published what.
-    let (_, clock_body) = http_get(&venue.http_base(), "/clock");
-    let clock: mogwai_protocol::VenueClock =
-        serde_json::from_str(&clock_body).expect("the venue clock");
-    let end = clock.venue_now_ns;
+    // A fixed sixty-second span inside the warmup, which the history handler
+    // has materialized by readiness. It used to run to the venue clock, the
+    // whole five-minute warmup, thousands of three-row page requests taking
+    // 11 s alone inside a 13 s test budget, so it failed whenever the gate's
+    // lane was busy. Several full pages and a terminal
+    // short one are all the cursor rule needs; the count is incidental.
     let start = venue.record.data_origin_ns;
+    let end = start + 60_000_000_000;
+    assert!(
+        end <= venue.record.run_start_ns,
+        "the paged window must sit inside the warmup, which is history at readiness"
+    );
 
     let (status, body) = http_get(
         &venue.http_base(),

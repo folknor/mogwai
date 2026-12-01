@@ -17,8 +17,13 @@ include = [
 # 2m49s against 1m08s for a warm check. Build input only: tests must not read
 # it. Script checks run cargo outside this injection, so a binary a script
 # builds itself is unstamped.
+#
+# Guarded by `if_exists` because brokkr runs the command in the tree cargo
+# builds, which for a `--commit` build is that commit's checkout, and the
+# script did not exist before 3dc09b9. There the variable is left unset, the
+# state a plain `cargo` build leaves it in and the entry point already handles.
 [cargo_env]
-MOGWAI_SOURCE_IDENTITY = "python3 scripts/source_identity.py"
+MOGWAI_SOURCE_IDENTITY = { command = "python3 scripts/source_identity.py", if_exists = "scripts/source_identity.py" }
 
 # The default shape: every crate with no feature on. That is the shipped shape
 # and the one every consumer builds - the crates that carry
@@ -131,11 +136,12 @@ curated = true
 # test phases never invoke rustdoc, so without this entry those lints are
 # declared and never evaluated - the vacuous-gate shape, in a manifest.
 #
-# `pre-test` rather than `pre-clippy`: it builds, so it does not belong beside
-# the source-level convention phases that are meant to fail before anything
-# compiles. `--no-deps` documents this workspace's own crates only, which is what
-# the lints are about; the dependencies are already compiled by the time this
-# runs, so the marginal cost is rustdoc over this workspace's crates.
+# `background`: rustdoc's lints take no input from clippy, so it runs beside
+# clippy and the prepare builds rather than in series ahead of the tests. That
+# stage forbids writing anything the run builds or reads, so it gets a target
+# directory of its own and `--locked`, which refuses rather than rewrites a
+# `Cargo.lock` the foreground cargo calls are reading. `--no-deps` documents
+# this workspace's own crates only, which is what the lints are about.
 # `--keep-going` because without it cargo stops scheduling after the first crate
 # that fails to document, and rot in several crates then costs one round trip
 # per crate to drain.
@@ -145,11 +151,11 @@ curated = true
 # cargo's progress output.
 [[script_check]]
 name = "rustdoc-links"
-command = "cargo doc --no-deps --workspace --keep-going"
+command = "cargo doc --locked --no-deps --workspace --keep-going --target-dir target/rustdoc"
 expect = "Generated"
 match = "contains"
 stream = "both"
-stage = "pre-test"
+stage = "background"
 
 # The control plane's request shape, checked by posting it at a real venue.
 #
@@ -170,7 +176,11 @@ stage = "pre-test"
 # divergence kind and fails on a deserializer refusal, which also drags the
 # readiness pin and the launcher contract through a real boot on every gate run.
 #
-# `post-test` because it needs a built binary, and it builds one rather than
+# `background`, so its build and boot overlap clippy and the prepare builds
+# instead of trailing the suite; brokkr joins it before any test binary is
+# listed, so the venue it boots never competes with a timed test. Its tightest
+# socket deadline is ten seconds per HTTP call, far above what build
+# contention costs. It needs a built binary, and it builds one rather than
 # trusting whatever is in `target/`: a check against a stale binary asserts
 # things about code that is not in the tree. The build is here rather than in
 # the script because the script reaches for `brokkr run`, and a check running
@@ -190,11 +200,11 @@ stage = "pre-test"
 # its built-in-defaults boot can time.
 [[script_check]]
 name = "control-plane-shapes"
-command = "cargo build --bin mogwai --target-dir target/smoke && MOGWAI_VENUE_BINARY=target/smoke/debug/mogwai python3 scripts/smoke.py control-shapes"
+command = "cargo build --locked --bin mogwai --target-dir target/smoke && MOGWAI_VENUE_BINARY=target/smoke/debug/mogwai python3 scripts/smoke.py control-shapes"
 expect = "PASS [control-shapes]"
 match = "contains"
 stream = "both"
-stage = "post-test"
+stage = "background"
 
 # The Python half of the stratified Roll conformance fixture.
 #
@@ -206,9 +216,8 @@ stage = "post-test"
 # clothes. A Rust test may not spawn Python, so the lane that runs it is this
 # one.
 #
-# `pre-test` because it needs no build: it reads a committed fixture and
-# computes, so putting it before the suite means a drifted fixture fails in
-# seconds rather than after the tests. The sentinel is the runner's own
+# `background` because it needs no build and writes nothing: it reads a
+# committed fixture and computes, beside clippy rather than in series with it. The sentinel is the runner's own
 # all-passed line, which it prints only when every case passed - a version
 # mismatch or a failing case exits before reaching it.
 [[script_check]]
@@ -217,7 +226,7 @@ command = "python3 analysis/roll_estimator.py conformance"
 expect = "spread conformance: all cases passed"
 match = "contains"
 stream = "stdout"
-stage = "pre-test"
+stage = "background"
 
 # The Document folders rules from AGENTS.md: nothing durable - `docs/`,
 # `reference/`, a crate README, a code comment under `crates/` - may cite a
