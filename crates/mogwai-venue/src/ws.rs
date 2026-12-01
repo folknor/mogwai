@@ -1570,7 +1570,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, mut passenger: Passen
         let mut frame = vec![VenueMessage::AccountState(
             engine.account_snapshot(crate::config::sim_now_ns(boat_sim)),
         )];
-        crate::http::stamp_account_risk(&engine, &passenger.account_state, &mut frame);
+        crate::http::stamp_account_risk(&passenger.account_state, &mut frame);
         let shape = engine.book_shape();
         drop(engine);
         if let Some(reservation) = lanes.reserve_swept(&shape, 0, 0) {

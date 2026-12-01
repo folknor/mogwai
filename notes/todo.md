@@ -977,44 +977,39 @@ classes.
   on an unrepresentable amount and have no repair counterpart to the one
   balance rows now have in `balance_row`. Both want a test before any change.
 
-- **A within-ledger degraded snapshot can be rolled back by an older whole
-  one.** `admit_account_snapshot` forwards a degraded capture without moving
-  the revision watermark, so a whole capture with a lower revision arriving
-  after it (reorder havoc) is admitted and overwrites the rows the degraded
-  one did convert. Deliberate today - a partial view beats none and the
-  frontier rule forbids advancing over it - but the alternative, per-row
-  merge or refusing degraded frames once a whole baseline exists, was never
-  weighed. Wants a test showing the rollback first.
+- **A connect can read the cache before a predecessor's queued account events
+  apply.** `connect` seeds its replacement bookkeeping (currencies, `ts_floor`)
+  and checks the cached account type from the host's cache, but account events
+  a dropped predecessor client - or this client's own retired generation -
+  had already enqueued may still be in the runner's queue. Applied after the
+  read, one can add a currency the replacement then fails to zero, or stamp
+  later than the replacement so nautilus skips its completeness flag, and
+  `connect` still observes its own pull applied and establishes the ledger.
+  The one-writer claim fences future enqueues, not ones already queued.
+  Closing it needs a drain or acknowledged barrier on the runner's queue
+  before the cache read.
 
-- **A replacement nautilus refuses is still recorded as established.** On the
-  pump path the adapter records a ledger as established when it enqueues the
-  whole replacement, not when the host applies it; `connect` checks
-  application by event id, the pump cannot. A cash account refusing a
-  decoded negative total would leave the replacement unapplied while the next
-  dial names the ledger as held, so the venue offers nothing. Closing it means
-  observing application off the runner thread, which the adapter has no
-  handle for today.
+- **A degraded snapshot that drops a margin row deletes that margin from the
+  host.** `MarginAccount::apply` replaces both margin maps wholesale on any
+  non-empty state, so a margin row `handle_account_state` cannot convert is
+  not "left at its previous value" the way a dropped balance row is: it is
+  removed. The adapter could substitute the cached row, but the cache is not
+  reachable off the runner.
 
-- **`generate_account_state` bypasses the snapshot order.** The trait method
-  emits a host-supplied `AccountState` with no admission, no `ts_event`
-  floor and no currency bookkeeping, so a host calling it can land a state
-  between admitted ones or ahead of the floor. Either fold it into the same
-  bookkeeping or state the scope at the method.
+- **Two uncached symbols settling in one currency collide in the host's
+  margin map.** A margin row whose symbol has no instrument definition is sent
+  with no instrument id, and nautilus files unattributed rows by currency
+  alone, so the second overwrites the first in iteration order.
 
-- **A sweep's account frame can pair pre-liquidation balances with
-  post-liquidation risk.** The sweeper can capture an account snapshot before
-  policy enforcement, append liquidation output, and then stamp the batch's
-  risk from the engine's final equity, so an earlier frame carries a risk
-  image later than its balances. The snapshot order orders the balance image
-  only. If the frame is promised as one atomic image, the capture belongs
-  after enforcement.
+- **`establish_account` checks the dial and admits its pull under two
+  separate guard holds.** A redial between them lets a pull read against the
+  previous dial be admitted and emitted before the final barrier check fails
+  the connect.
 
-- **Two execution clients on one nautilus account row are not ordered
-  against each other.** Each client admits snapshots against its own dial and
-  watermark; command output goes only to the issuing socket. Two clients
-  writing one cache row - one host, two execution clients, one account id -
-  interleave with no shared admission. Not a shipped topology; would need a
-  shared admission decision or the ordering check at host application.
+- **The unpoliced `GET /account` equity falls back to zero.** `risk_state`
+  reports `unwrap_or_default()` when the account holds no single valuable
+  currency, which reads as an account worth nothing rather than one the venue
+  could not value.
 
 - **The adapter synthesizes a terminal rejection for a write it cannot prove
   undelivered.** A receipt can outlive writer teardown after the bytes reached

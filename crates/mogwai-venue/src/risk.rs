@@ -83,6 +83,9 @@ pub(crate) struct RiskLedger {
     breach: Option<Breach>,
     /// Set by a `LockUntilReset` breach and cleared at the next boundary.
     locked: bool,
+    /// The last equity reading the ledger consumed, which is what `state`
+    /// publishes. The opening equity until the first evaluation.
+    last_equity: Decimal,
 }
 
 /// What the caller must do about an evaluation.
@@ -117,6 +120,7 @@ impl RiskLedger {
             policy,
             breach: None,
             locked: false,
+            last_equity: opening_equity,
         }
     }
 
@@ -169,6 +173,9 @@ impl RiskLedger {
         if self.breach.is_some() {
             return Verdict::Clear;
         }
+        // Consumed from here on: a terminated ledger takes nothing, while a
+        // locked one still ratchets and crosses its reset below.
+        self.last_equity = equity;
         let today = day_index(now_ns, self.policy.reset_minute_utc);
         if today != self.day_index {
             self.day_index = today;
@@ -274,9 +281,31 @@ impl RiskLedger {
         Verdict::Breached(breach)
     }
 
-    /// What to publish. Computed rather than stored, so it can never disagree
-    /// with the thresholds the enforcement just used.
-    pub(crate) fn state(&self, equity: Decimal) -> RiskState {
+    /// What to publish for a policed account: the budget as of the last
+    /// reading the ledger consumed. Computed from the ledger rather than
+    /// stored, so it can never disagree with the thresholds the enforcement
+    /// used, and taking no equity so no caller can hand it a fresher
+    /// valuation than the one judged.
+    ///
+    /// It once took the equity from its caller, which valued the engine at
+    /// stamp time - after a sweep's liquidation, or on an order between
+    /// sweeps - and substituted zero where the valuation failed, exactly where
+    /// enforcement declines to judge, so a strategy could read a budget no
+    /// evaluation produced.
+    pub(crate) fn state(&self) -> RiskState {
+        self.state_at(self.last_equity)
+    }
+
+    /// The same block against an equity the caller supplies. In production
+    /// only the unpoliced `GET /account` preview takes it, which reports a
+    /// live valuation for the evaluator and has no budget for it to
+    /// contradict; tests use it to read thresholds at a chosen equity. A
+    /// policed publication goes through `state`.
+    pub(crate) fn preview_state(&self, equity: Decimal) -> RiskState {
+        self.state_at(equity)
+    }
+
+    fn state_at(&self, equity: Decimal) -> RiskState {
         let trailing = self
             .policy
             .trailing_drawdown
@@ -378,7 +407,7 @@ mod tests {
         let mut ledger =
             RiskLedger::new(trailing(2_000, TrailingBasis::PeakEquity), 50_000.into(), 0);
         assert_eq!(ledger.observe(53_700.into(), 1), Verdict::Clear);
-        let state = ledger.state(53_000.into());
+        let state = ledger.preview_state(53_000.into());
         assert_eq!(
             state.trailing_threshold,
             Some(51_700.into()),
@@ -388,6 +417,36 @@ mod tests {
             state.trailing_remaining,
             Some(1_300.into()),
             "up 3,000 on the day and 700 of the 2,000 budget is gone"
+        );
+    }
+
+    /// A policed block publishes the reading the ledger consumed, not whatever
+    /// the caller valued at stamp time. The stamp once valued the engine after
+    /// a sweep's liquidation, so a frame showed a budget no evaluation had
+    /// judged, and zero where the valuation failed.
+    #[test]
+    fn the_published_budget_is_the_last_consumed_reading() {
+        let mut ledger =
+            RiskLedger::new(trailing(2_000, TrailingBasis::PeakEquity), 50_000.into(), 0);
+        assert_eq!(
+            ledger.state().equity,
+            Decimal::from(50_000),
+            "the opening equity before any evaluation"
+        );
+        assert_eq!(ledger.observe(53_700.into(), 1), Verdict::Clear);
+        assert_eq!(ledger.observe(53_000.into(), 2), Verdict::Clear);
+        let state = ledger.state();
+        assert_eq!(state.equity, Decimal::from(53_000));
+        assert_eq!(state.trailing_remaining, Some(1_300.into()));
+        assert!(matches!(
+            ledger.observe(40_000.into(), 3),
+            Verdict::Breached(_)
+        ));
+        assert_eq!(ledger.observe(60_000.into(), 4), Verdict::Clear);
+        assert_eq!(
+            ledger.state().equity,
+            Decimal::from(40_000),
+            "a terminated ledger consumes nothing after its breach"
         );
     }
 
@@ -402,7 +461,7 @@ mod tests {
         );
         assert_eq!(ledger.observe(53_700.into(), 1), Verdict::Clear);
         assert_eq!(
-            ledger.state(53_000.into()).trailing_threshold,
+            ledger.preview_state(53_000.into()).trailing_threshold,
             Some(48_000.into()),
             "an intraday peak does not ratchet an end-of-day trail"
         );
@@ -447,7 +506,7 @@ mod tests {
             "the next session restores the daily budget"
         );
         assert_eq!(
-            ledger.state(49_499.into()).day_open_equity,
+            ledger.preview_state(49_499.into()).day_open_equity,
             49_499.into(),
             "the new day measures from where the account actually opened it"
         );
@@ -472,7 +531,7 @@ mod tests {
         let mut ledger = RiskLedger::new(policy, 50_000.into(), 0);
         assert_eq!(ledger.observe(60_000.into(), 1), Verdict::Clear);
         assert_eq!(
-            ledger.state(60_000.into()).trailing_threshold,
+            ledger.preview_state(60_000.into()).trailing_threshold,
             Some(50_000.into()),
             "the trail froze at its lock level instead of reaching 58,000"
         );
@@ -515,7 +574,7 @@ mod tests {
         };
         let mut ledger = RiskLedger::new(policy, 50_000.into(), 0);
         assert_eq!(ledger.observe(53_000.into(), 1), Verdict::Clear);
-        let state = ledger.state(50_000.into());
+        let state = ledger.preview_state(50_000.into());
         assert_eq!(state.overall_threshold, Some(45_000.into()));
         assert_eq!(
             state.overall_remaining,
@@ -552,7 +611,10 @@ mod tests {
         };
         assert_eq!(breach.rule, BreachedRule::OverallDrawdown);
         assert_eq!(breach.action, BreachAction::Terminate);
-        assert_eq!(ledger.state(Decimal::from(47_000)).breached, Some(breach));
+        assert_eq!(
+            ledger.preview_state(Decimal::from(47_000)).breached,
+            Some(breach)
+        );
     }
 
     #[test]

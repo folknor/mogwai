@@ -430,10 +430,14 @@ budget to report, and an all-absent risk block would read as a policed account
 with nothing left rather than an account under no policy. Absence is the signal.
 
 The numbers are as stale as the last sweep. `equity` inside the block is the
-figure the last risk evaluation used, not one recomputed for the frame it rides
-on - the same staleness the account's marks already carry. Recomputing per frame
-would price a mark walk into the order path and would publish a budget the
-enforcement had not acted on.
+last reading the risk ledger consumed - a sweep's evaluation, or the account's
+opening equity before the first one - not one recomputed for the frame it rides
+on, the same staleness the account's marks already carry. Every frame of a batch
+carries the same block, so it is not an image paired with the balances beside
+it: a sweep that liquidates sends its pre-liquidation frame and the
+liquidation's own frames under one evaluation. Recomputing per frame would price
+a mark walk into the order path and would publish a budget the enforcement had
+not judged.
 
 What not to rely on: the field is optional on the wire, so a decoder written
 before it existed ignores it and behaves exactly as it did. A missing `risk` is

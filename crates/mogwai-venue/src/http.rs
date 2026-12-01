@@ -820,7 +820,7 @@ pub(crate) async fn process_order_cmd(
     // Under the engine lock, before it is dropped below: the equity the risk
     // state reports is read from this engine, so stamping after the drop would
     // read a book another command had already moved.
-    stamp_account_risk(&engine, account_state, &mut events);
+    stamp_account_risk(account_state, &mut events);
     // Released before these events are published, which makes the order visible
     // to the sweeper while its own `OrderAccepted` is still in this vec. The
     // engine mutex establishes mutation order; it does not establish
@@ -1487,13 +1487,6 @@ pub(crate) async fn account(
     .into_response()
 }
 
-/// The risk half of an account snapshot, over whichever ledger produced the
-/// account half, an existing account's or a preview of an unopened one.
-///
-/// An unpoliced account still reports its equity, which is the one number an
-/// evaluator wants whether or not anything is enforced against it. With no
-/// policy currency there is nothing to compute it in, so it reports the
-/// settlement currency's balance only when exactly one is held.
 /// Stamp the risk half onto every `AccountState` frame in a batch the engine
 /// just produced.
 ///
@@ -1518,11 +1511,13 @@ pub(crate) async fn account(
 /// currency, so there is no budget to report - `GET /account` still reports
 /// its equity, because an evaluator wants that either way, but a frame's
 /// `risk` means "what is being enforced" and nothing is.
-pub(crate) fn stamp_account_risk(
-    engine: &mogwai_engine::Engine,
-    account_state: &crate::run::Account,
-    events: &mut [VenueMessage],
-) {
+///
+/// A policed frame carries the ledger's last consumed reading, never a
+/// valuation taken here: every frame of a batch carries the same block, so a
+/// sweep's pass frame (captured before any liquidation) and the liquidation's
+/// own frames share the evaluation, and the block is not an image paired with
+/// the balances beside it (`docs/accounts.md`).
+pub(crate) fn stamp_account_risk(account_state: &crate::run::Account, events: &mut [VenueMessage]) {
     let mut ledger = None;
     for event in events.iter_mut() {
         let VenueMessage::AccountState(frame) = event else {
@@ -1535,15 +1530,26 @@ pub(crate) fn stamp_account_risk(
         if ledger.is_unpoliced() {
             continue;
         }
-        frame.risk = Some(risk_state(engine, ledger, frame));
+        frame.risk = Some(ledger.state());
     }
 }
 
+/// The risk half of an account snapshot, over whichever ledger produced the
+/// account half, an existing account's or a preview of an unopened one.
+///
+/// A policed account reports its ledger's last consumed reading, as its frames
+/// do. An unpoliced account still reports a live equity, which is the one
+/// number an evaluator wants whether or not anything is enforced against it.
+/// With no policy currency there is nothing to compute it in, so it reports
+/// the settlement currency's balance only when exactly one is held.
 fn risk_state(
     engine: &mogwai_engine::Engine,
     ledger: &crate::risk::RiskLedger,
     account: &AccountState,
 ) -> mogwai_protocol::risk::RiskState {
+    if !ledger.is_unpoliced() {
+        return ledger.state();
+    }
     let currency = ledger
         .currency()
         .map(str::to_owned)
@@ -1551,7 +1557,7 @@ fn risk_state(
     let equity = currency
         .and_then(|currency| crate::risk::equity_in(engine, &currency))
         .unwrap_or_default();
-    ledger.state(equity)
+    ledger.preview_state(equity)
 }
 
 /// The one currency an account holds, or `None` if it holds none or several.

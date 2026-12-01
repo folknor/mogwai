@@ -150,6 +150,22 @@ transport outage and is nothing like one. If the line repeats forever, the cause
 is almost always this client's two legs configured with different `speed`
 values; configure them alike.
 
+## One execution client per account row
+
+A host builds at most one mogwai execution client for a given account id over
+a given cache. Each client orders the account states it forwards against its
+own socket's ledger and revision, and command output reaches only the socket
+that issued it, so two clients writing one nautilus account row would
+interleave captures neither could order. `MogwaiExecutionClient::new` refuses
+the second while the first is alive; dropping the first releases the row.
+Other processes, and other caches in this one, are unaffected: the venue
+serves any number of connections on one account.
+
+`generate_account_state` is refused for the same reason. A host-built state
+carries no snapshot order, and nautilus applies account states in arrival
+order, so it would overwrite the venue's balances and margins with nothing
+able to put it back in order.
+
 ## A command your host submitted is not a command the venue saw
 
 The order path enqueues onto a channel a writer task drains, so `submit_order`,

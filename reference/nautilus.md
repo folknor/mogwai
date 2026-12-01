@@ -165,12 +165,20 @@ The split is absolute:
   and an internal redial names the ledger it holds on the upgrade, so the
   venue sends one capture whenever the ledger boarded differs. Verified at
   0.69 by the reconciliation test
-  `a_replaced_ledger_clears_what_the_old_one_left_in_the_cache`. What it does
-  not reach: a degraded replacement (a row dropped as unrepresentable) is
-  forwarded as an upsert and the replacement stays owed until a whole one
-  lands, and a host-generated state from `generate_account_state` is outside
-  this bookkeeping. A row dropped as unrepresentable leaves the previous value
-  standing. A wallet account derives `locked` from its own reservations.
+  `a_replaced_ledger_clears_what_the_old_one_left_in_the_cache`. Ordering and
+  establishment are kept apart: every forwarded capture, whole or not, bars
+  any older one from following it, while a ledger counts as held only after a
+  whole capture the host's account type is known to apply (a margin account
+  always; a cash or betting account only with no negative total; a wallet
+  only when `connect` observes it applied). A degraded replacement (a row
+  dropped as unrepresentable) is forwarded as an upsert and the replacement
+  stays owed until a whole one lands, as does one a cash account will refuse.
+  A row dropped as unrepresentable leaves the previous value standing.
+  `generate_account_state` is refused: a host-built state carries no snapshot
+  order and would outrank the venue's captures. One mogwai execution client
+  writes a given account row; a second on the same cache and account id is
+  refused at construction. A wallet account derives `locked` from its own
+  reservations.
 - Nautilus is authority for position quantity, average open price, realized and
   unrealized PnL, and notional, all computed from fills plus the instrument
   definition.

@@ -224,6 +224,11 @@ async fn ship_venue_havoc(
 }
 #[derive(Debug)]
 pub struct MogwaiExecutionClient {
+    /// This client's claim on its host's account row. Declared first so it is
+    /// released before `core`, whose `Rc` is what keeps the cache's address
+    /// from being reused while the claim names it; `Drop` has fenced the
+    /// tasks before any field goes.
+    _row: RowClaim,
     core: ExecutionClientCore,
     config: MogwaiExecClientConfig,
     emitter: ExecutionEventEmitter,
@@ -293,6 +298,68 @@ pub struct MogwaiExecutionClient {
     sink_dead: Arc<AtomicBool>,
 }
 
+/// One execution client's exclusive claim on a host's account row: the cache
+/// it writes into, by address, and the account id its events carry.
+///
+/// Each client orders the account states it emits against its own dial and
+/// its own frontiers, and command output reaches only the socket that issued
+/// it, so two mogwai clients writing one row - one host, two execution
+/// clients, one account id - would interleave captures neither could order.
+/// No shared admission is worth building for a topology nothing ships, so the
+/// second client is refused at construction instead, loudly.
+///
+/// The address is a sound identity while the claim is held: the claimant's
+/// `ExecutionClientCore` holds the cache's `Rc` for its whole life, so the
+/// allocation cannot be freed and reused under a live claim. What the claim
+/// does not cover: events a dropped predecessor had already enqueued, which
+/// the runner may apply after a successor's `connect` has read the cache, and
+/// any producer that is not a mogwai execution client.
+#[derive(Debug)]
+struct RowClaim {
+    key: (usize, String),
+}
+
+static CLAIMED_ROWS: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, String)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+impl RowClaim {
+    fn take(cache: &nautilus_common::cache::Cache, account_id: AccountId) -> anyhow::Result<Self> {
+        let key = (
+            std::ptr::from_ref(cache) as usize,
+            account_id.as_str().to_owned(),
+        );
+        let fresh = lock_recover(&CLAIMED_ROWS, "claimed account rows").insert(key.clone());
+        ensure!(
+            fresh,
+            "another mogwai execution client already writes account {account_id} into this host's \
+             cache; two clients on one account row cannot order their account states against \
+             each other"
+        );
+        Ok(Self { key })
+    }
+}
+
+impl Drop for RowClaim {
+    fn drop(&mut self) {
+        lock_recover(&CLAIMED_ROWS, "claimed account rows").remove(&self.key);
+    }
+}
+
+impl Drop for MogwaiExecutionClient {
+    /// Fences the writer before the claim goes. The reader and pump are
+    /// spawned tasks holding clones of the emitter, so dropping the client
+    /// alone would leave them able to enqueue into the row after a successor
+    /// took it. Retiring the generation under the exec-state guard is what
+    /// makes a late task refuse on its own, as `stop` does; then the aborts.
+    fn drop(&mut self) {
+        {
+            let _guard = lock_recover(&self.state, "exec state");
+            self.generation.store(NO_GENERATION, Ordering::Release);
+        }
+        abort_tasks(&self.task_handles);
+    }
+}
+
 /// The generation value meaning "no transport generation may emit".
 ///
 /// Zero is never issued: `next_generation` starts at 1, so a context can never
@@ -323,6 +390,7 @@ impl MogwaiExecutionClient {
             .timeout_secs(mogwai_protocol::DEFAULT_REQUEST_TIMEOUT_SECS)
             .build()
             .context("create HTTP client")?;
+        let row = RowClaim::take(&core.cache(), core.account_id)?;
         Ok(Self {
             core,
             http_quota: HttpQuota::from_conn(&conn_havoc(&config.havoc), SimClock::identity()),
@@ -341,6 +409,7 @@ impl MogwaiExecutionClient {
             generation: Arc::new(AtomicU64::new(NO_GENERATION)),
             next_generation: NO_GENERATION,
             sink_dead: Arc::new(AtomicBool::new(false)),
+            _row: row,
         })
     }
 
@@ -788,7 +857,7 @@ impl MogwaiExecutionClient {
             // later one of the same ledger, from an earlier connect whose own
             // wait proved it applied. Nothing is owed.
             // Sound only against a capture an earlier wait saw nautilus apply;
-            // `applied` moves at enqueue and proves nothing about the cache.
+            // `forwarded` moves at enqueue and proves nothing about the cache.
             let mirror = lock_recover(&self.state, "exec state");
             if let (Some(order), Some((ledger, revision))) =
                 (&state.order, &mirror.account.confirmed)
@@ -811,8 +880,17 @@ impl MogwaiExecutionClient {
                 .is_some_and(|account| account.events().iter().any(|e| e.event_id == event_id));
             if applied {
                 if let Some(order) = &state.order {
-                    lock_recover(&self.state, "exec state").account.confirmed =
-                        Some((order.ledger.clone(), order.revision));
+                    let mut mirror = lock_recover(&self.state, "exec state");
+                    mirror.account.confirmed = Some((order.ledger.clone(), order.revision));
+                    // Observed, so it establishes whatever admission could not
+                    // predict: a wallet host, or a first state that created
+                    // the row and was taken without the negative-total check.
+                    // Only a whole pull, and only of the ledger still bound.
+                    if admitted != Admitted::Degraded
+                        && mirror.account.bound.as_deref() == Some(order.ledger.as_str())
+                    {
+                        mirror.account.established = Some(order.ledger.clone());
+                    }
                 }
                 break;
             }
@@ -824,7 +902,7 @@ impl MogwaiExecutionClient {
                 if admitted == Admitted::Replacement {
                     mirror.account.established = None;
                 }
-                mirror.account.applied = None;
+                mirror.account.forwarded = None;
                 anyhow::bail!(
                     "account {} not applied after {:?}",
                     self.core.account_id,
@@ -1314,32 +1392,31 @@ impl ExecutionClient for MogwaiExecutionClient {
         self.core.cache().account_owned(&self.core.account_id)
     }
 
+    /// Refused. Every account state this adapter emits is a venue capture,
+    /// admitted against the venue's snapshot order (ledger and revision) under
+    /// the exec-state guard. A host-built state carries no such order, and
+    /// nautilus applies account states in arrival order, so one emitted here
+    /// would overwrite venue balances and replace both margin maps with
+    /// whatever the caller supplied - and could set the completeness flag in
+    /// `info` and zero currencies the venue still holds - with nothing able to
+    /// put it in order. The venue is the sole authority for the money this
+    /// adapter reports (`reference/nautilus.md`), so the entry point that
+    /// would let a host outrank it is closed rather than half-ordered.
+    /// Nautilus's own live path never calls it.
     fn generate_account_state(
         &self,
-        balances: Vec<AccountBalance>,
-        margins: Vec<MarginBalance>,
-        reported: bool,
-        ts_event: UnixNanos,
-        info: Option<nautilus_core::Params>,
+        _balances: Vec<AccountBalance>,
+        _margins: Vec<MarginBalance>,
+        _reported: bool,
+        _ts_event: UnixNanos,
+        _info: Option<nautilus_core::Params>,
     ) -> anyhow::Result<()> {
-        let account_state = NautilusAccountState::new(
-            self.core.account_id,
-            self.config.account_type,
-            balances,
-            margins,
-            reported,
-            UUID4::new(),
-            ts_event,
-            now_unix_nanos(self.sim),
-            None,
+        anyhow::bail!(
+            "the mogwai adapter does not emit host-generated account states for {}: the venue is \
+             the sole authority for its balances and margins, and a host-built state carries no \
+             snapshot order to admit it by",
+            self.core.account_id
         )
-        // The venue-specific `info` bag is the caller's, not ours: pass it
-        // through rather than dropping it, so a host that attaches account
-        // metadata sees it on the emitted event.
-        .with_info(info);
-        self.exec_context()
-            .emit(|e| e.send_account_state(account_state));
-        Ok(())
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
@@ -1531,6 +1608,27 @@ impl ExecutionClient for MogwaiExecutionClient {
         // a host that kept its cache across a new one - so neither can be left
         // to what this instance happens to have forwarded.
         if let Some(account) = self.core.cache().account_owned(&self.core.account_id) {
+            // The cached row's own type decides which `apply` nautilus runs,
+            // not this config, and `host_applies` predicts refusals from the
+            // config. A row retained under another type would make every
+            // prediction about it wrong, in the unsafe direction too.
+            let cached_type = {
+                use nautilus_model::{accounts::AccountAny, enums::AccountType};
+                match &account {
+                    AccountAny::Margin(_) => AccountType::Margin,
+                    AccountAny::Cash(_) => AccountType::Cash,
+                    AccountAny::Betting(_) => AccountType::Betting,
+                    AccountAny::Wallet(_) => AccountType::Wallet,
+                }
+            };
+            ensure!(
+                cached_type == self.config.account_type,
+                "the host's cache already holds account {} as a {:?} account, but this client is \
+                 configured for {:?}; nautilus applies states by the cached type",
+                self.core.account_id,
+                cached_type,
+                self.config.account_type,
+            );
             let mut state = lock_recover(&self.state, "exec state");
             state.account.currencies.extend(
                 account
@@ -3138,14 +3236,20 @@ struct AccountOrder {
     /// that dropped and has not yet been replaced would otherwise pass the
     /// `dials` check.
     live: bool,
-    /// The ledger the host holds a whole view of, as far as this adapter has
-    /// sent one. Named on each dial's upgrade so the venue can offer a capture
+    /// The ledger the host holds a whole view of. Recorded at enqueue only for
+    /// a whole replacement the configured account type is known to apply (see
+    /// `host_applies`), and by `connect` when it observes its whole pull
+    /// applied. Named on each dial's upgrade so the venue can offer a capture
     /// of a different ledger. `connect` clears it again if its pull is never
     /// observed applied.
     established: Option<String>,
-    /// The last whole capture admitted and handed to nautilus: its ledger and
-    /// revision. Moves at enqueue.
-    applied: Option<(String, u64)>,
+    /// The latest capture handed to nautilus, whole or not: its ledger and
+    /// revision. The ordering frontier, and nothing more - it moves at enqueue
+    /// for every admitted frame, including a degraded one and one the host is
+    /// predicted to refuse, because any of them may apply and an older capture
+    /// arriving after it would then overwrite newer rows. What it does not
+    /// claim is that the host holds a whole view; that is `established`.
+    forwarded: Option<(String, u64)>,
     /// The last capture a `connect` saw nautilus actually apply, by its event
     /// id in the cache. The only thing a later connect may treat as already
     /// held when its own pull is refused as not newer.
@@ -3169,8 +3273,8 @@ struct AccountOrder {
 /// How an admitted account snapshot is forwarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admitted {
-    /// Some rows could not be represented: forwarded as an upsert, watermark
-    /// left where it was.
+    /// Some rows could not be represented: forwarded as an upsert. It moves
+    /// the ordering frontier and establishes nothing.
     Degraded,
     /// A whole capture of the ledger the host already holds.
     Whole,
@@ -3210,24 +3314,33 @@ impl ExecState {
     ///   response names the ledger it was served on.
     /// - Within that ledger a revision at or below the last whole one applied
     ///   is refused. Equal is a duplicate, the same capture twice.
-    /// - The watermark advances only over a snapshot that arrived whole - the
-    ///   frontier rule, that a cursor may not advance over work whose success
-    ///   the same expression did not check. `handle_account_state` drops a row
-    ///   it cannot represent with a warning, and a degraded snapshot is still
-    ///   forwarded, because a partial view beats none; it just does not claim
-    ///   the ground a whole one would, so a well-formed earlier capture can
-    ///   still supersede it.
-    /// - A whole snapshot of a ledger the host holds no whole view of is a
-    ///   replacement: it carries nautilus's completeness flag and zero rows
-    ///   for every currency the host may still hold, so a currency only the
-    ///   old ledger had is cleared rather than left at its old value. A
-    ///   degraded one cannot be, since a row it failed to convert would be
-    ///   zeroed as though the venue had omitted it; the replacement stays
-    ///   owed until a whole one lands.
+    /// - Ordering and establishment are two frontiers, kept apart. The
+    ///   ordering frontier, `forwarded`, advances over every admitted frame:
+    ///   a degraded one (a row `handle_account_state` could not represent was
+    ///   dropped) and one the host is predicted to refuse alike, because
+    ///   either may apply, and an older capture admitted after it would then
+    ///   overwrite the rows it did carry - a rollback reorder havoc can
+    ///   produce. The claim it makes is only "nothing older may follow this",
+    ///   which every forwarded frame earns. The cost is accepted: an older
+    ///   capture arriving late can no longer refresh a row the newer degraded
+    ///   one dropped, which stays at whatever the host held, and a frame
+    ///   queued behind a refused one is discarded until the next capture.
+    /// - Establishment claims the host holds a whole view, so it is the
+    ///   frontier rule's: it moves only over a whole frame whose application
+    ///   is known. A whole snapshot of a ledger the host holds no whole view
+    ///   of is a replacement: it carries nautilus's completeness flag and
+    ///   zero rows for every currency the host may still hold, so a currency
+    ///   only the old ledger had is cleared rather than left at its old
+    ///   value. It records the ledger as established only when `applies`
+    ///   says the host's account type takes it; otherwise the replacement
+    ///   stays owed and the next dial asks for another capture. A degraded
+    ///   frame is never a replacement, since a row it failed to convert would
+    ///   be zeroed as though the venue had omitted it.
     fn admit_account_snapshot(
         &mut self,
         order: Option<&mogwai_protocol::SnapshotOrder>,
         whole: bool,
+        applies: bool,
     ) -> Option<Admitted> {
         let Some(order) = order else {
             tracing::warn!(
@@ -3244,25 +3357,27 @@ impl ExecState {
             );
             return None;
         }
-        if let Some((ledger, revision)) = &self.account.applied
+        if let Some((ledger, revision)) = &self.account.forwarded
             && ledger == &order.ledger
             && order.revision <= *revision
         {
             tracing::warn!(
                 revision = order.revision,
-                last_applied = revision,
-                "dropping stale account snapshot: not newer than the last applied one"
+                last_forwarded = revision,
+                "dropping stale account snapshot: not newer than the last forwarded one"
             );
             return None;
         }
+        self.account.forwarded = Some((order.ledger.clone(), order.revision));
         if !whole {
             return Some(Admitted::Degraded);
         }
-        self.account.applied = Some((order.ledger.clone(), order.revision));
         if self.account.established.as_deref() == Some(order.ledger.as_str()) {
             return Some(Admitted::Whole);
         }
-        self.account.established = Some(order.ledger.clone());
+        if applies {
+            self.account.established = Some(order.ledger.clone());
+        }
         Some(Admitted::Replacement)
     }
 
@@ -4456,7 +4571,8 @@ fn handle_account_state(
         return None;
     }
     let whole = balances.len() == state.balances.len() && margins.len() == state.margins.len();
-    let admitted = mirror.admit_account_snapshot(state.order.as_ref(), whole)?;
+    let applies = host_applies(ctx.account_type, &balances);
+    let admitted = mirror.admit_account_snapshot(state.order.as_ref(), whole, applies)?;
     if admitted == Admitted::Degraded {
         tracing::warn!(
             ts_event = ts_event.as_u64(),
@@ -4464,8 +4580,8 @@ fn handle_account_state(
             balances_sent = state.balances.len(),
             margins_kept = margins.len(),
             margins_sent = state.margins.len(),
-            "forwarding a degraded account snapshot without advancing the staleness \
-             watermark, so a well-formed earlier capture can still supersede it"
+            "forwarding a degraded account snapshot: it establishes nothing, and a dropped row \
+             keeps the host's previous value"
         );
     }
     let mut balances = balances;
@@ -4534,6 +4650,42 @@ fn handle_account_state(
     ctx.emit(|e| e.send_account_state(account_state));
     drop(mirror);
     Some((event_id, admitted))
+}
+
+/// Whether a host account of `account_type` is known to apply a state carrying
+/// `balances`, read off nautilus's `Account::apply` implementations at the
+/// pinned release.
+///
+/// The adapter cannot observe application on the pump path: its tasks run off
+/// the runner's thread and the cache is the runner's `Rc<RefCell<..>>`, so the
+/// only place it sees an event applied is `connect`, by event id. What it can
+/// do is predict the refusal, which nautilus makes deterministic per account
+/// type. A margin account refuses nothing but a foreign account id, which this
+/// adapter never sends. A cash account built from venue state never allows
+/// borrowing and refuses any negative total, and a betting account refuses
+/// one unconditionally; a venue running an unfunded account drives a total
+/// negative routinely (`docs/config.md`). A wallet account validates and
+/// normalizes against its own reservations, which the adapter cannot see, so
+/// it is never predicted to apply and is established only by `connect`'s
+/// observation.
+///
+/// Used for establishment only, never for ordering, and wrong only in the safe
+/// direction: a cash row a host built with borrowing allowed is predicted to
+/// refuse a state it takes, which costs one more capture on the next dial.
+/// The first state, which creates the row, is taken without the check; that
+/// case runs through `connect`, which observes it.
+fn host_applies(
+    account_type: nautilus_model::enums::AccountType,
+    balances: &[AccountBalance],
+) -> bool {
+    use nautilus_model::enums::AccountType;
+    match account_type {
+        AccountType::Margin => true,
+        AccountType::Cash | AccountType::Betting => {
+            balances.iter().all(|balance| !balance.total.is_negative())
+        }
+        _ => false,
+    }
 }
 
 /// The `info` key carrying a forwarded account snapshot's own `ts_event` when
@@ -4747,6 +4899,55 @@ mod tests {
             )),
         );
         MogwaiExecutionClient::new(core, config).expect("test client builds")
+    }
+
+    fn client_over(
+        cache: std::rc::Rc<std::cell::RefCell<nautilus_common::cache::Cache>>,
+    ) -> anyhow::Result<MogwaiExecutionClient> {
+        let config = MogwaiExecClientConfig {
+            base_url: "ws://127.0.0.1:1".into(),
+            ..MogwaiExecClientConfig::default()
+        };
+        let core = ExecutionClientCore::new(
+            nautilus_model::identifiers::TraderId::from(crate::config::DEFAULT_TRADER_ID),
+            ClientId::from("MOGWAI-EXEC"),
+            *MOGWAI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            config.account_type,
+            None,
+            cache,
+        );
+        MogwaiExecutionClient::new(core, config)
+    }
+
+    /// Two mogwai clients on one host account row cannot order their account
+    /// states against each other, so the second is refused at construction;
+    /// another host's cache is another row, and dropping the first frees it.
+    #[test]
+    fn a_second_client_on_one_account_row_is_refused() {
+        let cache = std::rc::Rc::new(std::cell::RefCell::new(
+            nautilus_common::cache::Cache::default(),
+        ));
+        let first =
+            client_over(std::rc::Rc::clone(&cache)).expect("the first client claims the row");
+        let second = client_over(std::rc::Rc::clone(&cache));
+        assert!(
+            second
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("already writes account")),
+            "a second client on the same row must be refused"
+        );
+        drop(second);
+        let elsewhere = client_over(std::rc::Rc::new(std::cell::RefCell::new(
+            nautilus_common::cache::Cache::default(),
+        )));
+        assert!(elsewhere.is_ok(), "another cache is another row");
+        drop(first);
+        assert!(
+            client_over(cache).is_ok(),
+            "the claim goes with the client that held it"
+        );
     }
 
     /// A mirror seeded with one order in `status`, plus the context that reads
@@ -5348,38 +5549,80 @@ mod tests {
         assert!(balance_row(&a_wire_balance("100.00", "40.00", "70.00"), usd).is_err());
     }
 
-    /// A degraded account snapshot must not retire the well-formed ones.
+    /// An older capture must not roll back a newer degraded one.
     ///
-    /// The frontier rule: the watermark may only advance over a snapshot every
-    /// row of which survived conversion. Advancing unconditionally meant a
-    /// snapshot that dropped rows (unknown currency, `locked + free != total`)
-    /// still claimed its instant, and the well-formed snapshot that reorder
-    /// havoc delivered a moment later for an earlier instant was then refused
-    /// as stale - leaving the account row degraded until a newer fill produced
-    /// another, which may never come.
+    /// A degraded snapshot (a row dropped as unrepresentable) is forwarded and
+    /// applied as an upsert, so the rows it did carry are the newest the host
+    /// holds. It once left the ordering frontier where it was, so a whole
+    /// capture of an earlier revision that reorder havoc delivered after it was
+    /// admitted and overwrote those rows with older values. Ordering now moves
+    /// over every forwarded frame; only establishment waits for a whole one.
     #[test]
-    fn a_degraded_account_snapshot_does_not_advance_the_staleness_watermark() {
+    fn an_older_capture_does_not_roll_back_a_newer_degraded_one() {
         let mut state = ExecState::default();
         state.account.bound = Some("a".to_owned());
         let at = |revision| order("a", revision);
-        assert!(state.admit_account_snapshot(Some(&at(10)), true).is_some());
         assert_eq!(
-            state.admit_account_snapshot(Some(&at(20)), false),
+            state.admit_account_snapshot(Some(&at(10)), true, true),
+            Some(Admitted::Replacement)
+        );
+        assert_eq!(
+            state.admit_account_snapshot(Some(&at(20)), false, true),
             Some(Admitted::Degraded),
             "a degraded snapshot is still forwarded - a partial view beats none"
         );
         assert_eq!(
-            state.admit_account_snapshot(Some(&at(15)), true),
-            Some(Admitted::Whole),
-            "and the well-formed earlier capture is still admitted, because the \
-             degraded one at 20 never claimed that ground"
+            state.admit_account_snapshot(Some(&at(15)), true, true),
+            None,
+            "the whole capture at 15 is older than rows the host already holds"
         );
         assert_eq!(
-            state.admit_account_snapshot(Some(&at(15)), true),
-            None,
-            "the whole capture at 15 did claim it, so it is not admitted twice - \
-             without this the test would pass against a watermark that never moves"
+            state.admit_account_snapshot(Some(&at(21)), true, true),
+            Some(Admitted::Whole),
+            "a newer whole capture still lands - without this the test would pass \
+             against a frontier that refuses everything"
         );
+    }
+
+    /// A replacement the host is predicted to refuse is not recorded as held.
+    ///
+    /// A cash account refuses any negative total, and a venue running an
+    /// unfunded account produces one. Recording the ledger as established at
+    /// enqueue made the next dial tell the venue the host held it, so no
+    /// capture was offered and the old ledger's currencies stayed in the cache.
+    #[test]
+    fn a_replacement_the_host_will_refuse_stays_owed() {
+        use nautilus_model::enums::AccountType;
+        let usd = Currency::from_str("USD").expect("USD is known");
+        let negative = Money::new(-5.0, usd);
+        let rows = [AccountBalance::new(negative, Money::zero(usd), negative)];
+        assert!(!host_applies(AccountType::Cash, &rows));
+        assert!(!host_applies(AccountType::Betting, &rows));
+        assert!(host_applies(AccountType::Margin, &rows));
+        assert!(
+            !host_applies(AccountType::Wallet, &[]),
+            "a wallet's application is never predicted"
+        );
+
+        let mut state = ExecState::default();
+        state.account.bound = Some("a".to_owned());
+        assert_eq!(
+            state.admit_account_snapshot(Some(&order("a", 1)), true, false),
+            Some(Admitted::Replacement),
+            "still forwarded with the flag, in case the host takes it"
+        );
+        assert_eq!(state.account.established, None, "but not claimed as held");
+        assert_eq!(
+            state.admit_account_snapshot(Some(&order("a", 1)), true, true),
+            None,
+            "and it still orders: the same capture is not admitted twice"
+        );
+        assert_eq!(
+            state.admit_account_snapshot(Some(&order("a", 2)), true, true),
+            Some(Admitted::Replacement),
+            "the next whole capture the host takes is the replacement"
+        );
+        assert_eq!(state.account.established.as_deref(), Some("a"));
     }
 
     fn order(ledger: &str, revision: u64) -> mogwai_protocol::SnapshotOrder {
@@ -5399,34 +5642,34 @@ mod tests {
         let mut state = ExecState::default();
         state.account.bound = Some("old".to_owned());
         assert_eq!(
-            state.admit_account_snapshot(Some(&order("old", 40)), true),
+            state.admit_account_snapshot(Some(&order("old", 40)), true, true),
             Some(Admitted::Replacement),
             "the first whole view of a ledger is a replacement"
         );
         assert_eq!(
-            state.admit_account_snapshot(Some(&order("old", 41)), true),
+            state.admit_account_snapshot(Some(&order("old", 41)), true, true),
             Some(Admitted::Whole)
         );
         state.account.bound = Some("new".to_owned());
         assert_eq!(
-            state.admit_account_snapshot(Some(&order("new", 1)), false),
+            state.admit_account_snapshot(Some(&order("new", 1)), false, true),
             Some(Admitted::Degraded),
             "a degraded capture of the new ledger is an upsert, not the replacement"
         );
         assert_eq!(
-            state.admit_account_snapshot(Some(&order("old", 42)), true),
+            state.admit_account_snapshot(Some(&order("old", 42)), true, true),
             None,
             "a late frame of the old ledger must not roll the account back"
         );
         assert_eq!(
-            state.admit_account_snapshot(Some(&order("new", 2)), true),
+            state.admit_account_snapshot(Some(&order("new", 2)), true, true),
             Some(Admitted::Replacement),
             "the replacement stays owed through the degraded frame, and revision 2 \
              of the new ledger is not stale against revision 41 of the old"
         );
         assert_eq!(state.account.established.as_deref(), Some("new"));
         assert_eq!(
-            state.admit_account_snapshot(None, true),
+            state.admit_account_snapshot(None, true, true),
             None,
             "a frame naming no ledger is a preview and never reaches a bound account"
         );

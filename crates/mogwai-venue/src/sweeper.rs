@@ -179,7 +179,7 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                 let mut cancelled = engine.cancel_unreadable_orders(&readable, venue_now);
                 if !cancelled.is_empty() {
                     let shape = engine.book_shape();
-                    crate::http::stamp_account_risk(&engine, account_state, &mut cancelled);
+                    crate::http::stamp_account_risk(account_state, &mut cancelled);
                     deliver(
                         &sweep.run,
                         account_state,
@@ -560,9 +560,15 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     );
                     let shape = engine.book_shape();
                     // After `enforce_policy`, which has just judged this pass's
-                    // equity, so the budget published is the one the
-                    // enforcement acted on rather than the previous pass's.
-                    crate::http::stamp_account_risk(&engine, account_state, &mut events);
+                    // equity, so the budget published is this pass's reading
+                    // rather than the previous pass's. Every frame of the batch
+                    // carries that one reading - the pass frame captured before
+                    // any liquidation and the liquidation's own frames alike -
+                    // because the block is the ledger's evaluation, not an image
+                    // paired with each frame's balances; moving the capture
+                    // after enforcement would not pair them either, since a
+                    // liquidation emits frames of its own.
+                    crate::http::stamp_account_risk(account_state, &mut events);
                     drop(engine);
                     if !events.is_empty() {
                         deliver(
@@ -2036,7 +2042,7 @@ mod tests {
             .risk
             .lock()
             .unwrap()
-            .state(engine.valuation_in("USD").expect("valuable"));
+            .preview_state(engine.valuation_in("USD").expect("valuable"));
         assert_eq!(
             state.peak_equity,
             Decimal::from(10_200),
@@ -2112,7 +2118,7 @@ mod tests {
                 .risk
                 .lock()
                 .unwrap()
-                .state(equity)
+                .preview_state(equity)
                 .day_open_equity,
             Decimal::from(10_000),
             "an unpoliced account must not be valued, so its day never re-anchored"
@@ -2147,7 +2153,7 @@ mod tests {
             "the engine owns no risk policy, so the frame leaves its ledger bare"
         );
 
-        crate::http::stamp_account_risk(&engine, &account_state, &mut events);
+        crate::http::stamp_account_risk(&account_state, &mut events);
 
         let VenueMessage::AccountState(frame) = &events[0] else {
             panic!("the batch still holds one account frame");
@@ -2182,7 +2188,7 @@ mod tests {
         let mut engine = account_state.engine.lock().await;
         let mut events = vec![VenueMessage::AccountState(engine.account_snapshot(10))];
 
-        crate::http::stamp_account_risk(&engine, &account_state, &mut events);
+        crate::http::stamp_account_risk(&account_state, &mut events);
 
         assert!(
             matches!(&events[0], VenueMessage::AccountState(frame) if frame.risk.is_none()),
@@ -2275,7 +2281,7 @@ mod tests {
             .risk
             .lock()
             .unwrap()
-            .state(engine.valuation_in("USD").expect("valuable"));
+            .preview_state(engine.valuation_in("USD").expect("valuable"));
         assert_eq!(
             state.peak_equity,
             Decimal::from(10_400),
@@ -2301,7 +2307,7 @@ mod tests {
             .risk
             .lock()
             .unwrap()
-            .state(engine.valuation_in("USD").expect("valuable"));
+            .preview_state(engine.valuation_in("USD").expect("valuable"));
         let span = crate::extremes::PriceSpan {
             high_px: Decimal::MAX,
             high_ns: 9,
@@ -2323,7 +2329,7 @@ mod tests {
             .risk
             .lock()
             .unwrap()
-            .state(engine.valuation_in("USD").expect("valuable"));
+            .preview_state(engine.valuation_in("USD").expect("valuable"));
         assert_eq!(
             after.peak_equity, before.peak_equity,
             "no reading from a partly unvaluable span may enter the ledger"
