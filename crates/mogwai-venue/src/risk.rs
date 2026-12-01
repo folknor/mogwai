@@ -181,7 +181,13 @@ impl RiskLedger {
         // locked one still ratchets and crosses its reset below.
         self.last_equity = equity;
         let today = day_index(now_ns, self.policy.reset_minute_utc);
-        if today != self.day_index {
+        // Forward only. An account rides several rivers whose clocks differ, so
+        // a slow ride's print can carry an older day than the ledger has
+        // already observed. Crossing on inequality rolled the period backward
+        // and lifted a daily lock on evidence older than the breach. An older
+        // reading is folded into the current period instead; the single
+        // policy clock across rides is still owed by the cross-ride fences.
+        if today > self.day_index {
             self.day_index = today;
             self.day_open_equity = equity;
             // A daily limit that locked the account lifts here, which is the
@@ -513,6 +519,37 @@ mod tests {
             ledger.preview_state(49_499.into()).day_open_equity,
             49_499.into(),
             "the new day measures from where the account actually opened it"
+        );
+    }
+
+    /// A slow ride's reading from an earlier day must not roll the period back
+    /// and lift a lock the current day earned.
+    #[test]
+    fn an_older_days_reading_does_not_lift_a_daily_lock() {
+        let policy = AccountPolicy {
+            trailing_drawdown: None,
+            daily_loss_limit: Some(DailyLossLimit {
+                amount: Decimal::from(500),
+                on_breach: BreachAction::LockUntilReset,
+            }),
+            reset_minute_utc: 0,
+            currency: Some("USD".to_owned()),
+            ..AccountPolicy::default()
+        };
+        let mut ledger = RiskLedger::new(policy, 50_000.into(), DAY + 1);
+        assert!(matches!(
+            ledger.observe(49_499.into(), DAY + 2),
+            Verdict::Breached(_)
+        ));
+        assert_eq!(ledger.observe(49_499.into(), 5), Verdict::Clear);
+        assert!(
+            ledger.is_locked(),
+            "a reading from the previous day leaves today's lock in place"
+        );
+        assert_eq!(
+            ledger.preview_state(49_499.into()).day_open_equity,
+            50_000.into(),
+            "an older reading does not reopen the period"
         );
     }
 

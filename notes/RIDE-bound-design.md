@@ -650,3 +650,89 @@ and apply that observes no ledger write with the hull still live. The gather
 that starts after a return commit and before `resume` still walks scans at
 pre-return frontiers until the cut exists, and the shared-frontier
 pre-return leak stands as recorded under rejected shapes.
+
+## Sequencer core handback: authority for a staged policy breach
+
+The core remains the next unbuilt link. This pass traced the production
+policy and completion paths and made no production or test changes.
+
+The policy evidence ruling puts the first actionable verdict at its earned
+instant and requires the commit to execute it. The ride identity ruling
+requires authority for each river a write touches. The current
+`enforce_policy` implements either breach action with `Engine::liquidate_all`.
+That method cancels every resting order and closes every eligible position
+using the initiating timestamp, including symbols other than the one the
+walk proved. The sweep may then complete the run for a terminating breach.
+Position retirement waits for return from an account-wide freeze, so a
+ledger can also retain a position on a river it no longer rides while a
+different river keeps it awake.
+
+For a witness, let a print on ride A earn a trailing drawdown breach while
+ride B has an open perpetual position and unbooked funding before B's
+breach cutoff. Calling the existing flatten at A's group closes B before
+that funding, so later catch-up charges a different position. Validating B's
+epoch alone cannot prove the funding prefix. Flattening A alone leaves B's
+exposure and orders in place and gives the existing termination path a
+false completion condition. A departed B has no live cutoff to sample,
+even if the cross-ride fence from link 2 moves forward.
+
+Settle whether to move the cutoff vector, debt and completion fence into
+the core, including the treatment of residual exposure with no current
+ride, or specify an interim breach contract for the first production
+landing. An interim contract needs to say what is committed at the breach,
+which orders and positions may still change, what keeps entry locked,
+and when completion is authorized. The core has no independent sweep and
+command switch that preserves these rulings: either entry point can be
+first to observe the print that earns the verdict. This pass leaves the
+existing sweep and command paths together until that boundary is settled.
+
+The engine cut, binder changes, bounded read, per-ride cursor, command
+catch-up, ordered publication and all core regression witnesses remain
+owed. Both backlog entries remain open. No gate was run for this handback.
+
+## Breach contract ruling (spar 01a2318e-b205-7983-8da2-2299513d33e0)
+
+This settles the handback above. The core does not take on the cutoff vector,
+flatten debt or departed-ride handling; it lands with an explicitly scoped
+breach contract, and those stay owed by the cross-ride fences link. The
+stated blocker was that link's own item re-raised against the core: the
+cross-ride misordering ships today in `enforce_policy`, and the core neither
+creates it nor needs it closed to be correct on its own ride.
+
+- A breach is an account-wide emergency action at the earned group instant
+  T: the group commits, the lock installs, `liquidate_all(T)` cancels every
+  resting order and attempts to close every position on any river, departed
+  ones included, under the same guard. Prepared evidence is invalidated
+  ledger-wide by the core's whole-group generation check (owed by the core
+  regardless); every other ride's cursor stays where it was and rebuilds
+  from the live ledger. Entry is checked after catch-up on both entry paths.
+- Not identical in effect to the shipped sweep, stated: the core can flatten
+  sooner (at the earned group, including from command catch-up), and its
+  per-ride cursor can recover an instant the shared frontier lost, so a
+  partial flatten can book funding on a residual where the old path booked
+  nothing. Neither double-charges. The wrong-quantity booking against another
+  ride's unbooked obligations stays owed by the cross-ride fences, with its
+  regression case.
+- The flatten is an attempt bounded by the recorded book; residual exposure
+  can survive. A terminating verdict completes a sole-account run after the
+  attempt regardless (no discharge worker exists, a terminated ledger is
+  locked forever, and the tape-fault shutdown would misstate an execution
+  outcome), but the final account state rides the breach batch explicitly
+  so completion is never the last word a client sees without it, subject to
+  the ordinary delivery-gap contract. A non-terminating breach carries the
+  residual into later groups under the lock.
+- Rejected: flattening only the triggering ride (terminate completes with
+  open exposure); flattening other rides at their committed cursors (a
+  committed cursor does not authorize inserting a close behind mutations
+  already published in commit order); gating completion on a zero-exposure
+  postcondition (a dead run serving forever).
+- A daily lock must not lift on an older day's print from a slow ride: the
+  period crosses forward only. The single policy clock stays with link 2.
+
+Built in this link (committed): the
+forward-only day crossing in `RiskLedger::observe` with witness
+`an_older_days_reading_does_not_lift_a_daily_lock`, and the explicit final
+account snapshot on a terminating flatten in `enforce_policy`, whose comment
+states the contract. The core itself, with every witness listed in the
+sections above, remains the next link, now with no open policy-authority
+question.

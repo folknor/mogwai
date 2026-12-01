@@ -1263,13 +1263,35 @@ fn enforce_policy(
         threshold = %breach.threshold,
         "an account breached its risk policy",
     );
+    // The breach contract until the cross-ride fences land: an account-wide
+    // emergency action at the triggering instant. Every resting order is
+    // cancelled and every position, on any river, departed ones included, is
+    // closed by a reduce-only IOC against its last recorded book. That close
+    // is an attempt bounded by the book's depth, so residual exposure can
+    // survive it. It is not ordered against another ride's obligations that
+    // ride has not yet booked: funding owed on that ride before this instant
+    // is later charged on the post-flatten quantity. A terminating verdict
+    // still completes a sole-account run after the attempt, residual or not,
+    // since a terminated ledger is locked forever and nothing could act on it.
     let flattened = engine.liquidate_all(to_ns);
-    let added = flattened.events.len();
+    let terminating = breach.action == mogwai_protocol::risk::BreachAction::Terminate;
+    let mut added = flattened.events.len();
+    let attempt_reported_state = flattened
+        .events
+        .iter()
+        .any(|event| matches!(event, VenueMessage::AccountState(_)));
     events.extend(flattened.events);
+    if terminating && !attempt_reported_state {
+        // A close can be rejected before it emits a snapshot, and completion
+        // follows this batch with no chance to reconcile, so the final account
+        // state, residual exposure included, rides the batch explicitly.
+        events.push(VenueMessage::AccountState(engine.account_snapshot(to_ns)));
+        added += 1;
+    }
     (
         emitted + added,
         originated + flattened.originated_orders,
-        breach.action == mogwai_protocol::risk::BreachAction::Terminate,
+        terminating,
     )
 }
 
