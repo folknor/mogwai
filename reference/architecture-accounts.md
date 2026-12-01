@@ -343,6 +343,16 @@ policy rather than multiplying `maintenance_per_contract` by a contract count,
 which read a notional-basis fraction as a per-contract amount and left a
 leveraged account unable to breach at any price.
 
+The breach decision is one exact sum per settlement currency: the cash balance,
+plus each position row's collateral (a derivative's unrealized, an equity's
+market value at that row's mark), less each row's maintenance, compared with
+zero. Exact rather than a `Decimal` fold because the rows sit in a hash map and
+`Decimal` addition is not associative - it rounds below its 96-bit precision and
+saturates at its range - so a fold could land on either side of the line
+depending on the launch's iteration order. A row's own term may still saturate,
+toward the sign of its gain; the sum over the terms is exact.
+`Engine::unrealized_pnl` sums a symbol's rows the same way.
+
 ## Funding, valuation and the policy currency
 
 Funding is checked per account at bind. The venue's `[balances]` is only what an

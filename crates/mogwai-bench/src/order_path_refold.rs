@@ -61,6 +61,8 @@ pub(crate) fn run(resting: usize, rounds: usize) {
         instruments: vec![instrument],
         balances: HashMap::from([("USD".to_owned(), Decimal::from(10_000_000))]),
         fill_seed: 7,
+        oms_type: mogwai_protocol::OmsType::Netting,
+        id_namespace: None,
     });
     engine.set_margin_policy(
         "AAPL".into(),

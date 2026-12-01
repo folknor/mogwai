@@ -196,6 +196,24 @@ pub struct EngineConfig {
     /// that advanced the tape's state would make the tape a function of consumer
     /// behaviour, which is exactly the market impact this venue excludes.
     pub fill_seed: u64,
+    /// How fills key position rows: one row per symbol under netting, one per
+    /// `position_id` under hedging. A construction input rather than a setter
+    /// because the rows, resting orders and minted ids a ledger accumulates are
+    /// all keyed under it, and switching it on a ledger with history would
+    /// leave them keyed under the wrong rule. The venue chooses it once per run.
+    pub oms_type: mogwai_protocol::OmsType,
+    /// Stamped into every identifier this ledger mints (`<n>-<namespace>`),
+    /// or `None` for a standalone engine minting bare `<n>`. Fixed for the
+    /// ledger's lifetime: the hedging position id fence in `hedging_refusal`
+    /// reads it, and a namespace changed under a live ledger would let a
+    /// caller-supplied id in the new namespace collide with a later mint.
+    ///
+    /// `Engine::build` panics on a namespace longer than
+    /// `mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN` or outside ASCII
+    /// alphanumerics. The namespace rides every account frame as the ledger's
+    /// name, and the frame-size bound charges it at that cap and one byte per
+    /// character; a longer one would void the bound.
+    pub id_namespace: Option<String>,
 }
 
 /// The band a liquidation close is judged against when nobody has told the
@@ -326,24 +344,139 @@ fn position_unrealized_checked(
     def.unrealized(qty, avg_px, mark_px)
 }
 
-/// [`position_unrealized_checked`], saturating in the position's direction on
-/// overflow.
+/// [`position_unrealized_checked`], saturating in the direction of the P and L
+/// on overflow.
 ///
 /// For the readers that must answer with a number - the margin breach test, the
 /// wire rows, the settlement credit. `valuation_at` uses the checked form
 /// instead, because a valuation that saturated would be a lie rather than a
 /// bound.
+///
+/// The bound follows the sign of the gain, not of the quantity: a long gains
+/// when the mark is above entry and a short when it is below, for linear and
+/// inverse contracts alike at positive prices. Choosing by quantity alone
+/// credited a long whose adverse move overflowed with `Decimal::MAX`, which
+/// turned the largest loss the type can hold into the largest gain. Overflow
+/// needs a nonzero quantity and a mark away from entry, since either being
+/// equal yields zero.
 fn position_unrealized(
     def: &mogwai_protocol::InstrumentDef,
     qty: Decimal,
     avg_px: Decimal,
     mark_px: Decimal,
 ) -> Decimal {
-    position_unrealized_checked(def, qty, avg_px, mark_px).unwrap_or(if qty.is_sign_negative() {
-        Decimal::MIN
+    position_unrealized_checked(def, qty, avg_px, mark_px).unwrap_or(
+        if qty.is_sign_positive() == (mark_px > avg_px) {
+            Decimal::MAX
+        } else {
+            Decimal::MIN
+        },
+    )
+}
+
+/// An exact, order-free sum of `Decimal` terms.
+///
+/// `Decimal` addition is neither associative at its 96-bit mantissa (a term
+/// below the running sum's precision is rounded away) nor at its range
+/// boundary (a saturating fold of `MAX`, `1`, `-MAX` gives zero where the
+/// exact sum is one), so a fold over a `HashMap` gives a different answer per
+/// iteration order, and the ledger's rows sit in one whose order differs per
+/// launch. This accumulates every term exactly instead.
+///
+/// The value is `hi * 2^96 + lo + frac / 10^28`, with `lo` normalized into
+/// `[0, 2^96)` and `frac` into `[0, 10^28)` after every term. A term splits
+/// into its integer part (below `2^96`) and its fraction lifted to scale 28
+/// (below `10^28`), so every intermediate fits an `i128` with room to spare,
+/// and `hi` moves by at most one per term: it cannot leave the `i64` range
+/// before the ledger holds more terms than an address space can index.
+/// With both lower limbs nonnegative, the sum is negative exactly when `hi`
+/// is.
+#[derive(Debug, Default, Clone, Copy)]
+struct ExactSum {
+    hi: i64,
+    lo: i128,
+    frac: i128,
+}
+
+impl ExactSum {
+    const FRAC_ONE: i128 = 10_i128.pow(28);
+    const LO_RADIX: i128 = 1_i128 << 96;
+
+    fn add(&mut self, term: Decimal) {
+        let scale = term.scale();
+        let unit = 10_i128.pow(scale);
+        let mantissa = term.mantissa();
+        self.frac += (mantissa % unit) * 10_i128.pow(28 - scale);
+        self.lo += mantissa / unit + self.frac.div_euclid(Self::FRAC_ONE);
+        self.frac = self.frac.rem_euclid(Self::FRAC_ONE);
+        let carry = self.lo.div_euclid(Self::LO_RADIX);
+        self.lo = self.lo.rem_euclid(Self::LO_RADIX);
+        self.hi += i64::try_from(carry).expect("one term carries at most one limb");
+    }
+
+    fn sub(&mut self, term: Decimal) {
+        self.add(-term);
+    }
+
+    fn is_negative(&self) -> bool {
+        self.hi < 0
+    }
+
+    /// The sum as a `Decimal`, clamped to its range and rounded once.
+    ///
+    /// Deterministic because the limbs are: the one rounding step is a single
+    /// `checked_add` of an integer and a scale-28 fraction, both canonical.
+    fn to_decimal_saturating(self) -> Decimal {
+        let decimal = |int: i128, frac: i128| {
+            Decimal::try_from_i128_with_scale(int, 0)
+                .ok()
+                .and_then(|int| int.checked_add(Decimal::from_i128_with_scale(frac, 28)))
+        };
+        match self.hi {
+            0 => decimal(self.lo, self.frac).unwrap_or(Decimal::MAX),
+            -1 => {
+                // Negate into a positive magnitude, borrowing across the
+                // fraction, so `-0.1` and values just inside `Decimal::MIN`
+                // convert rather than clamp.
+                let (int, frac) = if self.frac == 0 {
+                    (Self::LO_RADIX - self.lo, 0)
+                } else {
+                    (Self::LO_RADIX - self.lo - 1, Self::FRAC_ONE - self.frac)
+                };
+                decimal(int, frac).map_or(Decimal::MIN, |magnitude| -magnitude)
+            }
+            hi if hi > 0 => Decimal::MAX,
+            _ => Decimal::MIN,
+        }
+    }
+}
+
+/// What one position row contributes to the collateral the maintenance test
+/// measures, on top of the settlement cash balance.
+///
+/// The split is the one `valuation_in` makes, and for the same reason. A
+/// derivative's cash never moved when it opened, so only the gain since entry
+/// is outstanding: unrealized. An equity's cash moved by the whole notional,
+/// so what is outstanding is the shares' market value at the row's own mark -
+/// and counting only its unrealized would read a margin buy as an account that
+/// spent the money and received nothing, breaching it on the spot. Per row
+/// rather than per symbol, because hedged rows of one symbol carry their own
+/// marks (a freshly opened row starts at its fill price), which `valuation_at`
+/// honours too. Any other class contributes nothing, as `unrealized_pnl`
+/// answers zero for it.
+fn row_collateral(def: &InstrumentDef, position: &PositionState) -> Decimal {
+    if def.class.is_equity() {
+        def.notional(position.qty, position.mark_px)
+            .unwrap_or(if position.qty.is_sign_negative() {
+                Decimal::MIN
+            } else {
+                Decimal::MAX
+            })
+    } else if def.class.is_future() {
+        position_unrealized(def, position.qty, position.avg_px, position.mark_px)
     } else {
-        Decimal::MAX
-    })
+        Decimal::ZERO
+    }
 }
 
 /// What a margin breach does: refuse the order that would breach, or liquidate
@@ -500,6 +633,8 @@ impl EngineConfig {
             instruments,
             balances: HashMap::new(),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         }
     }
 }
@@ -870,10 +1005,6 @@ impl Engine {
         self.liquidation_band_ticks = band_ticks;
     }
 
-    pub fn set_oms_type(&mut self, oms_type: mogwai_protocol::OmsType) {
-        self.oms_type = oms_type;
-    }
-
     fn position_key_id(&self, position_id: Option<&String>) -> Option<String> {
         match self.oms_type {
             mogwai_protocol::OmsType::Netting => None,
@@ -1156,18 +1287,20 @@ impl Engine {
         else {
             return Decimal::ZERO;
         };
-        self.account
-            .positions
-            .iter()
-            .filter(|((position_symbol, _), _)| position_symbol.as_ref() == symbol)
-            .fold(Decimal::ZERO, |sum, (_, position)| {
-                sum.saturating_add(position_unrealized(
+        // Summed exactly, so the rows' `HashMap` order cannot move the answer;
+        // see `ExactSum`.
+        let mut sum = ExactSum::default();
+        for ((position_symbol, _), position) in &self.account.positions {
+            if position_symbol.as_ref() == symbol {
+                sum.add(position_unrealized(
                     def,
                     position.qty,
                     position.avg_px,
                     position.mark_px,
-                ))
-            })
+                ));
+            }
+        }
+        sum.to_decimal_saturating()
     }
 
     pub fn mark(&mut self, marks: &[(Symbol, Decimal)], ts: u64) -> MarkOutcome {
@@ -1443,37 +1576,6 @@ impl Engine {
         margins
     }
 
-    /// What one symbol's position contributes to the collateral the maintenance
-    /// test measures, on top of the settlement cash balance.
-    ///
-    /// The split is the one `valuation_in` makes, and for the same reason. A
-    /// derivative's cash never moved when it opened, so only the gain since
-    /// entry is outstanding: unrealized. An equity's cash moved by the whole
-    /// notional, so what is outstanding is the shares' market value - and
-    /// counting only its unrealized would read a margin buy as an account that
-    /// spent the money and received nothing, breaching it on the spot.
-    fn collateral_contribution(&self, symbol: &str) -> Decimal {
-        let Some(def) = self.instruments.get(symbol) else {
-            return Decimal::ZERO;
-        };
-        if !def.class.is_equity() {
-            return self.unrealized_pnl(symbol);
-        }
-        let qty = self.net_position(symbol);
-        let mark = self
-            .account
-            .positions
-            .iter()
-            .find(|((position_symbol, _), _)| position_symbol.as_ref() == symbol)
-            .map_or(Decimal::ZERO, |(_, position)| position.mark_px);
-        def.notional(qty, mark)
-            .unwrap_or(if qty.is_sign_negative() {
-                Decimal::MIN
-            } else {
-                Decimal::MAX
-            })
-    }
-
     fn apply_margin_breaches(
         &mut self,
         marks: &[(Symbol, Decimal)],
@@ -1495,44 +1597,37 @@ impl Engine {
                 .balances
                 .get(currency)
                 .unwrap_or(&Decimal::ZERO);
-            // Deduplicated by symbol: `unrealized_pnl` already sums every
-            // position keyed under a symbol, so folding it once per position
-            // key would count a hedged book's two legs twice over and declare
-            // a breach (or clear one) on twice the real P&L.
-            let settled_symbols: HashSet<&Symbol> = self
-                .account
-                .positions
-                .keys()
-                .map(|(other, _)| other)
-                .filter(|other| {
-                    self.instruments
-                        .get(*other)
-                        .is_some_and(|other_def| other_def.class.settlement_currency() == currency)
-                })
-                .collect();
-            let unrealized = settled_symbols.iter().fold(Decimal::ZERO, |sum, other| {
-                sum.saturating_add(self.collateral_contribution(other))
-            });
-            let maintenance = self
-                .account
-                .positions
-                .iter()
-                .filter_map(|((other, _), position)| {
-                    let other_policy = self.margin.get(other)?;
-                    let other_def = self.instruments.get(other)?;
-                    (other_def.class.settlement_currency() == currency).then(|| {
-                        // Through the policy, which is what honours `basis`. A
-                        // notional policy states its maintenance as a fraction,
-                        // so multiplying it by a contract count read a 40
-                        // percent requirement on two contracts as eighty cents -
-                        // a leveraged account that could never breach. The
-                        // per-contract case is unchanged, since that is exactly
-                        // what `maintenance` computes for it.
-                        other_policy.maintenance(other_def, position.qty, position.mark_px)
-                    })
-                })
-                .fold(Decimal::ZERO, Decimal::saturating_add);
-            let breached = total.saturating_add(unrealized) < maintenance;
+            // Cash plus every row's collateral, less every row's maintenance,
+            // summed exactly: the rows sit in a `HashMap`, and a saturating or
+            // rounding fold over them could land on either side of the line
+            // depending on the launch's iteration order. One pass, one term
+            // pair per row, so a hedged book's legs each count once.
+            let mut headroom = ExactSum::default();
+            headroom.add(total);
+            for ((other, _), position) in &self.account.positions {
+                let Some(other_def) = self.instruments.get(other) else {
+                    continue;
+                };
+                if other_def.class.settlement_currency() != currency {
+                    continue;
+                }
+                headroom.add(row_collateral(other_def, position));
+                if let Some(other_policy) = self.margin.get(other) {
+                    // Through the policy, which is what honours `basis`. A
+                    // notional policy states its maintenance as a fraction,
+                    // so multiplying it by a contract count read a 40
+                    // percent requirement on two contracts as eighty cents -
+                    // a leveraged account that could never breach. The
+                    // per-contract case is unchanged, since that is exactly
+                    // what `maintenance` computes for it.
+                    headroom.sub(other_policy.maintenance(
+                        other_def,
+                        position.qty,
+                        position.mark_px,
+                    ));
+                }
+            }
+            let breached = headroom.is_negative();
             match (breached, policy.breach_action) {
                 (true, MarginBreachAction::Refuse) => {
                     self.margin_breached.insert(symbol);
@@ -2198,7 +2293,21 @@ impl Engine {
         reason = "new() seeds the instrument table; a Default impl would diverge or be dead surface"
     )]
     pub fn new() -> Self {
-        Self::build(EngineConfig::unbound(default_instruments()))
+        Self::new_under(mogwai_protocol::OmsType::Netting, None)
+    }
+
+    /// As `new`, under the given construction-time position keying and id
+    /// namespace.
+    #[cfg(test)]
+    pub(crate) fn new_under(
+        oms_type: mogwai_protocol::OmsType,
+        id_namespace: Option<&str>,
+    ) -> Self {
+        Self::build(EngineConfig {
+            oms_type,
+            id_namespace: id_namespace.map(str::to_owned),
+            ..EngineConfig::unbound(default_instruments())
+        })
     }
 
     /// Placeholder identity for `EngineConfig::unbound` and `new()`, both of
@@ -2227,6 +2336,14 @@ impl Engine {
     /// engine is the single source of truth for the identity it stamps on every
     /// `AccountState` it produces.
     pub fn build(config: EngineConfig) -> Self {
+        if let Some(namespace) = &config.id_namespace {
+            assert!(
+                namespace.len() <= mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
+                    && namespace.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+                "a ledger namespace is at most {} ASCII alphanumerics, got {namespace:?}",
+                mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
+            );
+        }
         let enforce_funds = !config.balances.is_empty();
         let instruments = config
             .instruments
@@ -2251,7 +2368,7 @@ impl Engine {
             closed: HashMap::new(),
             fills: Vec::new(),
             armed: VecDeque::new(),
-            id_namespace: None,
+            id_namespace: config.id_namespace,
             snapshot_revision: 0,
             venue_order_seq: 0,
             trade_seq: 0,
@@ -2268,7 +2385,7 @@ impl Engine {
             liquidation_band_ticks: DEFAULT_LIQUIDATION_BAND_TICKS,
             fee_surcharge: None,
             event_sim: SimClock::identity(),
-            oms_type: mogwai_protocol::OmsType::Netting,
+            oms_type: config.oms_type,
         }
     }
 
@@ -2276,27 +2393,6 @@ impl Engine {
         let mut defs: Vec<_> = self.instruments.values().cloned().collect();
         defs.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         defs
-    }
-
-    /// Stamp `namespace` into every identifier this ledger mints from now on.
-    ///
-    /// Called by the venue on a freshly built engine, before it has minted
-    /// anything; see the `id_namespace` field for why the venue owes it.
-    ///
-    /// # Panics
-    ///
-    /// On a namespace longer than `mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN`
-    /// or outside ASCII alphanumerics. The namespace rides every account frame
-    /// as the ledger's name, and the frame-size bound charges it at that cap
-    /// and one byte per character; a longer one would void the bound.
-    pub fn set_id_namespace(&mut self, namespace: String) {
-        assert!(
-            namespace.len() <= mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
-                && namespace.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-            "a ledger namespace is at most {} ASCII alphanumerics, got {namespace:?}",
-            mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
-        );
-        self.id_namespace = Some(namespace);
     }
 
     /// Advance `seq` and render it under the ledger's namespace:
@@ -4261,6 +4357,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
 
         let state = e.account_snapshot(1);
@@ -4288,6 +4386,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::new(),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         assert_eq!(
             e.account_snapshot(1).account_id.as_str(),
@@ -4305,10 +4405,24 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(usdt))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         })
     }
 
     fn futures_engine(cash: i64, action: MarginBreachAction) -> Engine {
+        futures_engine_under(cash, action, mogwai_protocol::OmsType::Netting)
+    }
+
+    fn hedged_futures_engine(cash: i64, action: MarginBreachAction) -> Engine {
+        futures_engine_under(cash, action, mogwai_protocol::OmsType::Hedging)
+    }
+
+    fn futures_engine_under(
+        cash: i64,
+        action: MarginBreachAction,
+        oms_type: mogwai_protocol::OmsType,
+    ) -> Engine {
         let def = InstrumentDef {
             symbol: "MNQ".into(),
             class: InstrumentClass::Future {
@@ -4327,6 +4441,8 @@ mod tests {
             instruments: vec![def],
             balances: HashMap::from([("USD".into(), Decimal::from(cash))]),
             fill_seed: 11,
+            oms_type,
+            id_namespace: None,
         });
         engine.set_margin_policy(
             "MNQ".into(),
@@ -4454,6 +4570,8 @@ mod tests {
             instruments: vec![make_def("MNQ", "NQ"), make_def("MES", "ES")],
             balances: HashMap::from([("USD".into(), Decimal::from(20_000))]),
             fill_seed: 1,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         for symbol in ["MNQ", "MES"] {
             engine.set_margin_policy(
@@ -4971,6 +5089,8 @@ mod tests {
                 ("USDT".to_string(), Decimal::ZERO),
             ]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         engine.set_fee_schedule(
             "BTCUSDT".into(),
@@ -5124,8 +5244,7 @@ mod tests {
 
     #[test]
     fn hedging_keeps_two_opposing_fills_as_two_positions() {
-        let mut engine = futures_engine(20_000, MarginBreachAction::Refuse);
-        engine.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut engine = hedged_futures_engine(20_000, MarginBreachAction::Refuse);
         let mut buy = mnq_order("HEDGE-1", Side::Buy, 1, 21_000);
         buy.position_id = Some("LONG".into());
         let mut sell = mnq_order("HEDGE-2", Side::Sell, 1, 21_000);
@@ -5142,8 +5261,7 @@ mod tests {
 
     #[test]
     fn a_hedging_order_without_a_position_id_opens_a_venue_assigned_one() {
-        let mut engine = futures_engine(20_000, MarginBreachAction::Refuse);
-        engine.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut engine = hedged_futures_engine(20_000, MarginBreachAction::Refuse);
         let fill = future_fill(&mut engine, "HEDGE-1", 1, 21_000, 1);
         assert!(
             fill.position_id
@@ -5155,8 +5273,7 @@ mod tests {
 
     #[test]
     fn a_hedging_fill_reports_the_position_id_the_venue_booked_it_against() {
-        let mut engine = futures_engine(20_000, MarginBreachAction::Refuse);
-        engine.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut engine = hedged_futures_engine(20_000, MarginBreachAction::Refuse);
         let mut order = mnq_order("HEDGE-1", Side::Buy, 1, 21_000);
         order.position_id = Some("BOOK-7".into());
         let events = engine.process_with_market(
@@ -5176,6 +5293,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::new(),
             fill_seed,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         })
     }
 
@@ -7202,6 +7321,8 @@ mod tests {
             // the order is refused before it can rest.
             balances: HashMap::from([("BTC".to_string(), Decimal::from(10))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let accepted = e.process_with_market(
             Command::SubmitOrder(trailing_stop("T1", Side::Sell, 90, 10)),
@@ -7241,6 +7362,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.process_with_market(
             Command::SubmitOrder(trailing_stop("T2", Side::Buy, 110, 10)),
@@ -7268,6 +7391,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.process_with_market(
             Command::SubmitOrder(trailing_stop("T2", Side::Buy, 110, 10)),
@@ -7304,6 +7429,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.process_with_market(
             Command::SubmitOrder(trailing_stop("T2", Side::Buy, 110, 10)),
@@ -7376,6 +7503,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("BTC".to_string(), Decimal::from(10))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let accepted = e.process_with_market(
             Command::SubmitOrder(trailing_stop_limit("TL1", Side::Sell, 90, 10, 2)),
@@ -7415,6 +7544,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("BTC".to_string(), Decimal::from(10))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.process_with_market(
             Command::SubmitOrder(trailing_stop_limit("TSL-AMEND", Side::Sell, 90, 10, 2)),
@@ -7469,6 +7600,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.process_with_market(
             Command::SubmitOrder(trailing_stop_limit("TL2", Side::Buy, 110, 10, 2)),
@@ -7495,6 +7628,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("BTC".to_string(), Decimal::from(10))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         // Trigger 90, limit 88: sell at 88 or better, never worse.
         e.process_with_market(
@@ -7699,6 +7834,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("BTC".to_string(), Decimal::from(10))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let mut no_offset = unactivated_trail("TA7", Side::Sell, 110, 10);
         no_offset.trail_offset = None;
@@ -7742,6 +7879,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("BTC".to_string(), Decimal::from(10))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         // A sell trail activating at 110: the market at 100 has not touched it.
         e.process_with_market(
@@ -7831,6 +7970,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("BTC".to_string(), Decimal::from(10))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let out = e.process_with_market(
             Command::SubmitOrder(unactivated_trail("TA4", Side::Sell, 110, 10)),
@@ -7860,6 +8001,8 @@ mod tests {
             // Half the base the one-unit sell trail needs.
             balances: HashMap::from([("BTC".to_string(), Decimal::new(5, 1))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.process_with_market(
             Command::SubmitOrder(unactivated_trail("TA5", Side::Sell, 110, 10)),
@@ -7935,6 +8078,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("BTC".to_string(), Decimal::from(10))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.process_with_market(
             Command::SubmitOrder(unactivated_trail("TA6", Side::Sell, 110, 10)),
@@ -8016,6 +8161,8 @@ mod tests {
             instruments: vec![def],
             balances: HashMap::from([("USD".to_string(), Decimal::from(shape.cash))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         if let Some(policy) = shape.margin {
             engine.set_margin_policy("AAPL".into(), policy);
@@ -8283,6 +8430,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let mut order = limit_order("REST", 1);
         order.price = Some(Decimal::from(1));
@@ -8318,6 +8467,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let mut order = limit_order("REST", 1);
         order.price = Some(Decimal::from(1));
@@ -8353,6 +8504,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let mut order = limit_order("REST", 1);
         order.price = Some(Decimal::from(1));
@@ -8396,6 +8549,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let mut order = limit_order("REST", 1);
         order.price = Some(Decimal::from(1));
@@ -8533,6 +8688,8 @@ mod tests {
                         ("USDT".to_owned(), Decimal::ZERO),
                     ]),
                     fill_seed: 7,
+                    oms_type: mogwai_protocol::OmsType::Netting,
+                    id_namespace: None,
                 })
             })
             .find(|engine| {
@@ -8581,8 +8738,7 @@ mod tests {
     /// both are pinned here.
     #[test]
     fn hedged_legs_close_in_the_order_they_opened() {
-        let mut e = futures_engine(100_000_000, MarginBreachAction::Refuse);
-        e.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut e = hedged_futures_engine(100_000_000, MarginBreachAction::Refuse);
         for leg in 1..=10 {
             fill_future(&mut e, &format!("L{leg}"), Side::Buy, 1, 21_000);
         }
@@ -8653,6 +8809,10 @@ mod tests {
     /// A funded engine on the spot default instrument, cash enough that no test
     /// here is measuring the funds gate by accident.
     fn linked_engine() -> Engine {
+        linked_engine_under(mogwai_protocol::OmsType::Netting)
+    }
+
+    fn linked_engine_under(oms_type: mogwai_protocol::OmsType) -> Engine {
         Engine::build(EngineConfig {
             account_id: test_account_id(),
             instruments: default_instruments(),
@@ -8661,6 +8821,8 @@ mod tests {
                 ("BTC".to_string(), Decimal::from(100)),
             ]),
             fill_seed: 7,
+            oms_type,
+            id_namespace: None,
         })
     }
 
@@ -9151,8 +9313,7 @@ mod tests {
     /// bracket's exits are the orders written reduce-only.
     #[test]
     fn a_group_refuses_a_hedging_reduce_only_member_before_admitting_anything() {
-        let mut e = linked_engine();
-        e.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut e = linked_engine_under(mogwai_protocol::OmsType::Hedging);
         let mut entry = limit_order("ENTRY", 1);
         entry.price = Some(Decimal::from(100));
         let entry = linked(
@@ -9218,6 +9379,8 @@ mod tests {
                 ("BTC".to_string(), Decimal::from(100)),
             ]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let mut first = limit_order("FIRST", 1);
         first.price = Some(Decimal::from(300));
@@ -10108,6 +10271,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let mut order = limit_order("G1", 1);
         order.price = Some(Decimal::from(1));
@@ -10158,6 +10323,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(1_000_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let mut order = limit_order("D1", 1);
         order.price = Some(Decimal::from(1));
@@ -10259,6 +10426,8 @@ mod tests {
             instruments: vec![forex(Decimal::new(1, 6), -Decimal::new(2, 6))],
             balances: HashMap::from([("USD".to_string(), Decimal::from(100_000))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.set_margin_policy(
             "EURUSD".into(),
@@ -10303,6 +10472,8 @@ mod tests {
             instruments: vec![forex(Decimal::new(1, 6), -Decimal::new(2, 6))],
             balances: HashMap::from([("USD".to_string(), Decimal::from(100_000))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.set_margin_policy(
             "EURUSD".into(),
@@ -10349,6 +10520,8 @@ mod tests {
             instruments: vec![perpetual(Decimal::new(1, 4))],
             balances: HashMap::from([("USDT".to_string(), Decimal::from(100_000))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.set_margin_policy(
             "BTCUSDT.P".into(),
@@ -10399,6 +10572,8 @@ mod tests {
             instruments: vec![perpetual(-Decimal::new(1, 4))],
             balances: HashMap::from([("USDT".to_string(), Decimal::from(100_000))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.set_margin_policy(
             "BTCUSDT.P".into(),
@@ -10462,6 +10637,8 @@ mod tests {
                 instruments: vec![perpetual(rate)],
                 balances: HashMap::from([("USDT".to_string(), Decimal::from(100_000))]),
                 fill_seed: 0,
+                oms_type: mogwai_protocol::OmsType::Netting,
+                id_namespace: None,
             });
             e.set_margin_policy(
                 "BTCUSDT.P".into(),
@@ -10518,6 +10695,8 @@ mod tests {
             instruments: vec![perpetual(Decimal::new(1, 4))],
             balances: HashMap::from([("USDT".to_string(), Decimal::from(100_000))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.set_margin_policy(
             "BTCUSDT.P".into(),
@@ -10566,6 +10745,8 @@ mod tests {
             )],
             balances: HashMap::from([("USDT".to_string(), Decimal::from(100_000))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.set_margin_policy(
             "BTCUSDT.P".into(),
@@ -10620,6 +10801,8 @@ mod tests {
             )],
             balances: HashMap::from([("USDT".to_string(), Decimal::from(100_000))]),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         e.set_margin_policy(
             "BTCUSDT.P".into(),
@@ -10790,8 +10973,7 @@ mod tests {
     /// incoming buy ten is twenty, not a net of ten.
     #[test]
     fn projected_qty_on_a_hedged_book_is_the_larger_side() {
-        let mut e = futures_engine(200_000, MarginBreachAction::Refuse);
-        e.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut e = hedged_futures_engine(200_000, MarginBreachAction::Refuse);
         fill_future(&mut e, "L", Side::Buy, 10, 21_000);
         fill_future(&mut e, "S", Side::Sell, 10, 21_000);
         assert_eq!(
@@ -11818,6 +12000,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::new(),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
 
         // Book 2: deep - hundreds of open and closed orders and a long fill
@@ -11827,6 +12011,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::new(),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         for i in 0..200 {
             // A far-from-market limit rests; a marketable one fills and closes.
@@ -11991,8 +12177,7 @@ mod tests {
         // A futures book carries margin rows the spot cases cannot produce, and
         // `book_shape().margins` is what reserves them. Two hedged positions in
         // one symbol are the case a per-position margin row under-reserves.
-        let mut hedged = futures_engine(200_000, MarginBreachAction::Refuse);
-        hedged.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut hedged = hedged_futures_engine(200_000, MarginBreachAction::Refuse);
         for (index, side) in [(1, Side::Buy), (2, Side::Sell)] {
             let mut leg = mnq_order(&format!("HEDGE-{index}"), side, 1, 21_000);
             leg.position_id = Some(format!("LEG-{index}"));
@@ -12050,8 +12235,7 @@ mod tests {
     /// is what covers the gap.
     #[test]
     fn worst_case_byte_budget_covers_a_liquidation_cascade() {
-        let mut engine = futures_engine(3_000, MarginBreachAction::Liquidate);
-        engine.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut engine = hedged_futures_engine(3_000, MarginBreachAction::Liquidate);
         for index in 1..=2 {
             let mut leg = mnq_order(&format!("LONG-{index}"), Side::Buy, 1, 21_000);
             leg.position_id = Some(format!("LEG-{index}"));
@@ -12096,6 +12280,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::new(),
             fill_seed: 0,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         // The position the protective leg reduces, one lot against a ten-lot
         // stop, so the cap clamps the fill and cancels the remainder.
@@ -12170,6 +12356,8 @@ mod tests {
             instruments,
             balances: HashMap::new(),
             fill_seed: 1,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         for (index, (symbol, _, _)) in pairs.iter().enumerate() {
             let mut resting = order_with(
@@ -12539,6 +12727,8 @@ mod tests {
             instruments: default_instruments(),
             balances: HashMap::from([("USDT".to_string(), Decimal::from(100))]),
             fill_seed: 42,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         let out = e.process_with_market(Command::SubmitOrder(candidate), 1, Some(reading));
         assert!(
@@ -12630,8 +12820,7 @@ mod tests {
         assert_eq!(accepted.map(String::as_str), Some("V-18446744073709551615"));
         assert_eq!(filled.map(|fill| fill.trade_id.as_str()), Some("T-1"));
 
-        let mut hedged = Engine::new();
-        hedged.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut hedged = Engine::new_under(mogwai_protocol::OmsType::Hedging, None);
         let events = hedged.process_stamped(Command::SubmitOrder(order("ID-2", 1)), 1);
         let fill = events
             .iter()
@@ -12661,9 +12850,7 @@ mod tests {
     /// the scan tiebreak.
     #[test]
     fn a_namespaced_ledger_stamps_every_minted_id() {
-        let mut hedged = Engine::new();
-        hedged.set_oms_type(mogwai_protocol::OmsType::Hedging);
-        hedged.set_id_namespace("abc0".to_owned());
+        let mut hedged = Engine::new_under(mogwai_protocol::OmsType::Hedging, Some("abc0"));
         let events = hedged.process_stamped(Command::SubmitOrder(order("ID-2", 1)), 1);
         let fill = events
             .iter()
@@ -12684,8 +12871,7 @@ mod tests {
     /// nautilus's 36-character `TradeId` cap, so no fill is refused for length.
     #[test]
     fn the_widest_namespaced_trade_id_fits_the_nautilus_cap() {
-        let mut e = Engine::new();
-        e.set_id_namespace("3w5e11264sgsf".to_owned());
+        let mut e = Engine::new_under(mogwai_protocol::OmsType::Netting, Some("3w5e11264sgsf"));
         e.trade_seq = u64::MAX - 1;
         let events = e.process_stamped(Command::SubmitOrder(order("ID-1", 1)), 1);
         let fill = events
@@ -12801,8 +12987,7 @@ mod tests {
 
     #[test]
     fn hedging_reduce_only_without_position_id_is_rejected() {
-        let mut e = Engine::new();
-        e.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        let mut e = Engine::new_under(mogwai_protocol::OmsType::Hedging, None);
         let mut reduce = order("hedge-reduce", 1);
         reduce.reduce_only = true;
         let out = e.process_stamped(Command::SubmitOrder(reduce), 1);
@@ -12811,6 +12996,145 @@ mod tests {
             "hedging reduce-only order requires a position_id"
         );
         assert!(e.open_orders().is_empty());
+    }
+
+    /// A caller-supplied hedging id in this ledger's minted form, for a
+    /// sequence it has not minted yet, would book into the same row as the
+    /// anonymous order the ledger later mints it for. It is refused; the id the
+    /// ledger did mint stays usable, and so do ids outside its grammar.
+    #[test]
+    fn a_hedging_id_the_ledger_has_yet_to_mint_is_refused() {
+        let mut e = Engine::new_under(mogwai_protocol::OmsType::Hedging, Some("abc0"));
+        let fill_of = |events: &[VenueMessage]| {
+            events.iter().find_map(|event| match event {
+                VenueMessage::OrderFilled(fill) => fill.position_id.clone(),
+                _ => None,
+            })
+        };
+
+        let mut squatter = order("squat", 1);
+        squatter.position_id = Some("BTCUSDT-2-abc0".into());
+        let out = e.process_stamped(Command::SubmitOrder(squatter), 1);
+        assert_eq!(
+            reject_reason(&out),
+            "position_id is in the venue-minted form for a sequence not yet minted"
+        );
+
+        let minted = fill_of(&e.process_stamped(Command::SubmitOrder(order("anon-1", 1)), 2));
+        assert_eq!(minted.as_deref(), Some("BTCUSDT-1-abc0"));
+        let mut echo = order("echo", 1);
+        echo.position_id = minted;
+        let echoed = fill_of(&e.process_stamped(Command::SubmitOrder(echo), 3));
+        assert_eq!(echoed.as_deref(), Some("BTCUSDT-1-abc0"));
+
+        for (n, id) in [
+            "BTCUSDT-02-abc0",
+            "BTCUSDT-2-zzz9",
+            "BTCUSDT-2",
+            "ETHUSDT-2-abc0",
+            "BTCUSDT-99999999999999999999-abc0",
+            "mine",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut supplied = order(&format!("own-{n}"), 1);
+            supplied.position_id = Some(id.into());
+            let booked = fill_of(&e.process_stamped(Command::SubmitOrder(supplied), 4));
+            assert_eq!(booked.as_deref(), Some(id), "{id} is never minted here");
+        }
+
+        let anon = fill_of(&e.process_stamped(Command::SubmitOrder(order("anon-2", 1)), 5));
+        assert_eq!(anon.as_deref(), Some("BTCUSDT-2-abc0"));
+    }
+
+    /// The breach test's sum must not depend on the order the rows are
+    /// visited in. A saturating fold of `MAX, 1, -MAX` gives zero and of
+    /// `MAX, -MAX, 1` gives one; a rounding fold drops a term below the running
+    /// sum's precision in one order and keeps it in another.
+    #[test]
+    fn exact_sum_is_independent_of_term_order() {
+        let tiny = Decimal::new(1, 28);
+        let cases: [&[Decimal]; 3] = [
+            &[Decimal::MAX, Decimal::ONE, Decimal::MIN],
+            &[Decimal::MAX, tiny, -Decimal::MAX, -tiny, tiny],
+            &[Decimal::new(-1, 1), Decimal::MIN, Decimal::MAX],
+        ];
+        let expected = [Decimal::ONE, tiny, Decimal::new(-1, 1)];
+        for (terms, expected) in cases.into_iter().zip(expected) {
+            let mut order: Vec<Decimal> = terms.to_vec();
+            for rotation in 0..order.len() {
+                order.rotate_left(1);
+                for reversed in [false, true] {
+                    let mut walk = order.clone();
+                    if reversed {
+                        walk.reverse();
+                    }
+                    let mut sum = ExactSum::default();
+                    walk.iter().for_each(|term| sum.add(*term));
+                    assert_eq!(
+                        sum.to_decimal_saturating(),
+                        expected,
+                        "rotation {rotation}, reversed {reversed}"
+                    );
+                    assert_eq!(sum.is_negative(), expected.is_sign_negative());
+                }
+            }
+        }
+        let mut below = ExactSum::default();
+        below.add(Decimal::MIN);
+        below.add(Decimal::MIN);
+        assert!(below.is_negative());
+        assert_eq!(below.to_decimal_saturating(), Decimal::MIN);
+        let mut above = ExactSum::default();
+        above.add(Decimal::MAX);
+        above.add(Decimal::MAX);
+        assert_eq!(above.to_decimal_saturating(), Decimal::MAX);
+        let mut edge = ExactSum::default();
+        edge.add(Decimal::MIN);
+        edge.add(Decimal::new(1, 1));
+        assert_eq!(
+            edge.to_decimal_saturating(),
+            Decimal::MIN + Decimal::new(1, 1)
+        );
+    }
+
+    /// An overflowing unrealized saturates toward the gain's sign, not the
+    /// quantity's: a long whose mark collapsed is the largest loss, never the
+    /// largest gain.
+    #[test]
+    fn an_overflowing_unrealized_saturates_toward_its_sign() {
+        let def = InstrumentDef {
+            symbol: "MNQ".into(),
+            class: InstrumentClass::Future {
+                underlying: "NQ".into(),
+                settlement_currency: "USD".into(),
+                multiplier: Decimal::from(2),
+                asset_class: WireAssetClass::Index,
+            },
+            price_precision: 2,
+            size_precision: 0,
+            price_increment: Decimal::new(25, 2),
+            size_increment: Decimal::ONE,
+        };
+        let huge = Decimal::MAX / Decimal::from(2);
+        let lot = Decimal::from(10);
+        assert_eq!(
+            position_unrealized(&def, lot, huge, Decimal::ONE),
+            Decimal::MIN
+        );
+        assert_eq!(
+            position_unrealized(&def, lot, Decimal::ONE, huge),
+            Decimal::MAX
+        );
+        assert_eq!(
+            position_unrealized(&def, -lot, huge, Decimal::ONE),
+            Decimal::MAX
+        );
+        assert_eq!(
+            position_unrealized(&def, -lot, Decimal::ONE, huge),
+            Decimal::MIN
+        );
     }
 
     #[test]
@@ -13109,6 +13433,8 @@ mod tests {
             instruments: Vec::new(),
             balances: HashMap::new(),
             fill_seed: 1,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         assert!(engine.ensure_instrument(def.clone()));
         let margin = MarginPolicy {
@@ -13160,6 +13486,8 @@ mod tests {
             }],
             balances: HashMap::from([("XBT".to_string(), Decimal::ZERO)]),
             fill_seed: 3,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         })
     }
 

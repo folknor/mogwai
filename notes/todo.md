@@ -644,26 +644,34 @@ classes.
   opened ledger the checks never saw. Needs opening to be excluded by a
   pending reservation, or the admission to revalidate the ledger it claims.
 
-- **A caller-supplied hedged position id can merge with a minted one.** Under
-  hedging a supplied `position_id` keys the position verbatim and nothing
-  checks it against the venue-minted shape, so a caller that supplies
-  `SYM-1-<ns>` and a later anonymous submit that mints the same string book
-  into one row. Whether that happens depends on the ledger's random namespace,
-  so which positions exist can differ between launches. Either refuse a
-  supplied id in the minted shape or mint around ids already in the book.
+- **A minted hedging position id can exceed the echo cap.** The engine mints
+  `{symbol}-{n}-{namespace}`, up to 32 + 1 + 20 + 1 + 13 = 67 bytes, while
+  `validate_submit_order` caps a supplied `position_id` at
+  `MAX_ECHOED_ID_LEN` (64) and `POSITION_ROW_MAX_BYTES` charges it at that
+  cap. `OrderFilled` and the position rows serialize the full id, so a
+  consumer echoing it back on a reduce-only order is refused at ingress, and
+  the frame-size bound under-counts the row. Reached only with a long symbol
+  and a sequence past roughly 10^17, but the bound is meant to hold by
+  construction. Dropping the symbol from the minted string (the row key
+  already carries it and the sequence is ledger-wide) is one shape; the
+  hedging id fence in `hedging_refusal` would follow the grammar.
 
-- **Margin breach sums follow hash order at the saturation boundary.** The
-  maintenance and unrealized totals in `apply_margin_breaches` fold
-  `account.positions` with saturating adds in `HashMap` order; with mixed
-  signs near the `Decimal` limits a different order saturates differently and
-  can flip the breach decision. Fold in `positions_in_close_order` order, or
-  sum in a wider type.
+- **Saturated terms in the margin breach sum are silent.** The breach sum
+  in `apply_margin_breaches` is exact, but a single row's unrealized or equity
+  notional that overflows `Decimal` is clamped to `MIN`/`MAX` in
+  `position_unrealized` and `row_collateral` with no `warn_saturated` and no
+  clipped flag, unlike the ledger accumulation helpers in `account.rs` whose
+  ruling is that saturation must be loud. Two clamped terms of opposite sign
+  also cancel where the real difference would not.
 
-- **`Engine::set_oms_type` on a live engine does not rekey its rows.**
-  Switching netting to hedging or back changes how `position_key_id` reads a
-  fill without migrating the stored `(symbol, position_id)` keys. The venue
-  sets the mode once per run before any fill; the standalone setter does not
-  say so or refuse a populated book.
+- **Other ledger sums still fold `Decimal` in hash order.** `free_balance`
+  and `held_balances` in `account.rs`, `margin_requirement` and the
+  position and order quantity sums in `lib.rs`, and the funds checks in
+  `orders.rs` fold `HashMap` iterations with `saturating_add`. `Decimal`
+  addition rounds below its precision and saturates at its range, so the
+  admission check and the reported margin rows can differ by launch at the
+  edges. The breach decision and `unrealized_pnl` sum through `ExactSum`
+  in `lib.rs`; the same accumulator would close these.
 
 - **One residual divergence between the boat implementation and the glossary's
   Boat entry.** The two concrete divergences the cold review raised landed on

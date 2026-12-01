@@ -161,6 +161,16 @@ one, "reduce whatever I have" is ambiguous when several independent or
 opposing positions exist, so the venue rejects the submit instead of assigning
 a fresh position id that cannot refer to an existing position.
 
+A hedging order may supply any `position_id` of its own, with one exception:
+it may not claim an id the venue has yet to mint. Venue-assigned ids take the
+form `<symbol>-<n>-<namespace>`, and a supplied id in that form, under the
+ledger's own namespace, for a sequence the ledger has not reached, is rejected
+with "position_id is in the venue-minted form for a sequence not yet minted".
+Without that, the venue's later anonymous order minting the same id would book
+into the consumer's position. Echoing back an id the venue has already
+assigned - which is how a reduce-only order names its position - is always
+allowed.
+
 Set it in your run config:
 
 ```toml

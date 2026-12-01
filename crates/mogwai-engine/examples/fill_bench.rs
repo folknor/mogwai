@@ -37,6 +37,8 @@ fn engine(fill_seed: u64) -> Engine {
         instruments: default_instruments(),
         balances: HashMap::new(),
         fill_seed,
+        oms_type: mogwai_protocol::OmsType::Netting,
+        id_namespace: None,
     })
 }
 
@@ -105,6 +107,8 @@ fn futures_book(size: usize) -> (Engine, Vec<(mogwai_protocol::Symbol, Decimal)>
         instruments,
         balances: HashMap::from([("USD".into(), Decimal::from(1_000_000))]),
         fill_seed: 1,
+        oms_type: mogwai_protocol::OmsType::Netting,
+        id_namespace: None,
     });
     let policy = MarginPolicy {
         initial_per_contract: Decimal::from(2000),

@@ -42,11 +42,71 @@ impl Engine {
     /// member was then refused in pass two, with its siblings already accepted
     /// and possibly filled - the exact atomicity break the group frame exists to
     /// prevent, in the mode a bracket's exits are most likely to be written for.
+    ///
+    /// It also holds the fence between caller-supplied and venue-minted
+    /// hedging ids. A supplied id keys its row verbatim, so a caller that
+    /// supplied `SYM-7-<namespace>` before this ledger minted sequence 7 would
+    /// book into the same row as the later anonymous order the ledger minted
+    /// it for. The rule refuses exactly the strings this ledger will mint in
+    /// future: its own grammar for this symbol (`{symbol}-{n}-{namespace}`, or
+    /// `{symbol}-{n}` with no namespace), with `n` the canonical render of a
+    /// sequence above `position_seq`. Echoing back an id the ledger already
+    /// minted stays legal - a hedging reduce-only order must name one - and an
+    /// id in another ledger's namespace is never minted here. What the fence
+    /// proves is only that the ledger never mints that string, not that it
+    /// issued it for this symbol: `position_seq` is ledger-wide, so a sequence
+    /// spent on another symbol or on a rejected submit passes, and is safe
+    /// because it is never minted again. The namespace and keying are
+    /// construction inputs, so the fence's domain cannot move under it, and
+    /// the sequence only advances, so the group's second pass never refuses
+    /// what the dry pass admitted.
     fn hedging_refusal(&self, order: &SubmitOrder) -> Option<String> {
-        (self.oms_type == mogwai_protocol::OmsType::Hedging
-            && order.position_id.is_none()
-            && order.reduce_only)
-            .then(|| "hedging reduce-only order requires a position_id".to_string())
+        if self.oms_type != mogwai_protocol::OmsType::Hedging {
+            return None;
+        }
+        match &order.position_id {
+            None => order
+                .reduce_only
+                .then(|| "hedging reduce-only order requires a position_id".to_string()),
+            Some(id) => self
+                .is_future_minted_position_id(&order.symbol, id)
+                .then(|| {
+                    "position_id is in the venue-minted form for a sequence not yet minted"
+                        .to_string()
+                }),
+        }
+    }
+
+    /// Whether `next_position_id` would, at some later sequence, mint `id`
+    /// for `symbol`. See `hedging_refusal`.
+    fn is_future_minted_position_id(&self, symbol: &str, id: &str) -> bool {
+        let Some(rest) = id
+            .strip_prefix(symbol)
+            .and_then(|rest| rest.strip_prefix('-'))
+        else {
+            return false;
+        };
+        let digits = match self.id_namespace.as_deref() {
+            Some(namespace) => match rest
+                .strip_suffix(namespace)
+                .and_then(|rest| rest.strip_suffix('-'))
+            {
+                Some(digits) => digits,
+                None => return false,
+            },
+            None => rest,
+        };
+        // Canonical only: `mint` renders a u64 with no sign and no leading
+        // zero, so "07" or "+7" is a string it never produces.
+        if digits.is_empty()
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
+            return false;
+        }
+        digits
+            .parse::<u64>()
+            .is_ok_and(|seq| seq > self.position_seq)
     }
 
     /// The one home of the closing-snapshot rule for the order-entry paths.

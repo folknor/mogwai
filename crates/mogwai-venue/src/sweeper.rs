@@ -1859,6 +1859,8 @@ mod tests {
             instruments: vec![def],
             balances: HashMap::from([("USD".into(), Decimal::from(10_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         engine.set_margin_policy(
             "MNQ".into(),
@@ -1918,6 +1920,8 @@ mod tests {
             instruments: vec![def],
             balances: HashMap::from([("USDT".into(), Decimal::from(100_000))]),
             fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
         });
         engine.set_margin_policy(
             "BTCUSDT.P".into(),

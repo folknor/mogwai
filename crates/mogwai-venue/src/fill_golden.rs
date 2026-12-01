@@ -286,6 +286,8 @@ fn run_scenario(band_vol_mult: f64, profiles: &crate::source::Rivers) -> Vec<Cel
         instruments: vec![def.clone()],
         balances: HashMap::new(),
         fill_seed: RunSeeds::from_run_seed(GOLDEN_RUN_SEED).fill,
+        oms_type: mogwai_protocol::OmsType::Netting,
+        id_namespace: None,
     });
     let increment = def.price_increment;
     let mut meta = HashMap::new();

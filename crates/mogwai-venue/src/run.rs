@@ -874,12 +874,10 @@ impl Run {
             instruments: Vec::new(),
             balances,
             fill_seed: self.account_opening_terms.fill_seed,
+            oms_type: self.account_opening_terms.oms_type,
+            id_namespace: namespace,
         });
-        engine.set_oms_type(self.account_opening_terms.oms_type);
         engine.set_liquidation_band_ticks(self.account_opening_terms.fill_band_max_ticks);
-        if let Some(namespace) = namespace {
-            engine.set_id_namespace(namespace);
-        }
         engine
     }
 
