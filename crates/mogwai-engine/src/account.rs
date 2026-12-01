@@ -81,6 +81,20 @@ pub(crate) struct PositionState {
     pub(crate) qty: Decimal,
     pub(crate) avg_px: Decimal,
     pub(crate) mark_px: Decimal,
+    /// When this position lifetime began on its ledger: the ordinal of the
+    /// first booked fill that opened the row, drawn from the engine's
+    /// `position_open_seq`. Preserved through adds, partial closes and flips;
+    /// a row closed exactly is removed, so a later fill on the same key opens
+    /// a new lifetime with a new ordinal.
+    ///
+    /// This is the close-order key, second after the symbol, for every path
+    /// that walks the book (`Engine::positions_in_close_order`). The position
+    /// id string cannot serve: an unpadded sequence sorts `SYM-10-` before
+    /// `SYM-9-`, and a caller-supplied id can compare against the ledger's
+    /// random namespace, so its order against a minted leg would change
+    /// between launches. The ordinal is unique per ledger, so the order is
+    /// total and never falls back to `HashMap` iteration.
+    pub(crate) opened: u64,
 }
 
 #[derive(Debug, Default)]
@@ -625,18 +639,22 @@ impl Engine {
             Side::Buy => fill.last_qty,
             Side::Sell => -fill.last_qty,
         };
-        let current = self
+        let existing = self
             .account
             .positions
             .get(&(
                 std::sync::Arc::clone(&fill.symbol),
                 self.position_key_id(fill.position_id.as_ref()),
             ))
-            .cloned()
-            .unwrap_or_default();
+            .cloned();
+        let opens = existing.is_none();
+        let current = existing.unwrap_or_default();
 
         let mut clipped = false;
-        let next = next_position(&current, delta, fill.last_px, &mut clipped);
+        let mut next = next_position(&current, delta, fill.last_px, &mut clipped);
+        if opens && next.qty != Decimal::ZERO {
+            next.opened = self.next_position_open();
+        }
         if clipped {
             self.warn_saturated(&SaturationKey::Symbol(Symbol::clone(&fill.symbol)));
         }
@@ -995,6 +1013,7 @@ fn next_position(
             qty: delta,
             avg_px: px,
             mark_px: px,
+            opened: current.opened,
         };
     }
 
@@ -1025,6 +1044,7 @@ fn next_position(
             qty: add_clamped(current.qty, delta, clipped),
             avg_px,
             mark_px: current.mark_px,
+            opened: current.opened,
         };
     }
 
@@ -1038,18 +1058,21 @@ fn next_position(
             qty,
             avg_px: current.avg_px,
             mark_px: current.mark_px,
+            opened: current.opened,
         }
     } else if delta_abs == current_abs {
         PositionState {
             qty: Decimal::ZERO,
             avg_px: Decimal::ZERO,
             mark_px: Decimal::ZERO,
+            opened: current.opened,
         }
     } else {
         PositionState {
             qty,
             avg_px: px,
             mark_px: current.mark_px,
+            opened: current.opened,
         }
     }
 }

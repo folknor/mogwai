@@ -36,7 +36,7 @@ mod account;
 mod divergence;
 mod orders;
 
-use account::{Account, Warned};
+use account::{Account, PositionState, Warned};
 
 /// Upper bound on the engine-side armed-divergence queue.
 ///
@@ -708,13 +708,17 @@ pub struct Engine {
     /// `Run::ledger_namespace`.
     ///
     /// The namespace is constant for the ledger's life and the counters stay
-    /// local, so the relative order of this ledger's own ids - which the
-    /// position sorts in the liquidation paths read lexically - is the same
-    /// as without one and never depends on another account's traffic.
+    /// local, so no id this ledger mints depends on another account's
+    /// traffic. Nothing orders by these strings: the paths that walk the book
+    /// order positions by `PositionState::opened`.
     id_namespace: Option<String>,
     venue_order_seq: u64,
     trade_seq: u64,
     position_seq: u64,
+    /// Source of `PositionState::opened`: one ordinal per position lifetime
+    /// on this ledger, drawn at the booked fill that opens the row, whatever
+    /// the position id is and whoever named it.
+    position_open_seq: u64,
     /// The last price each symbol was marked at, kept for every class rather
     /// than only the ones that post margin. This is what lets a spot holding be
     /// valued: the base asset sits in the ledger as a currency balance and the
@@ -1529,16 +1533,7 @@ impl Engine {
                     // first leaves the account still breached after the
                     // cascade it was supposed to end.
                     if let Some((_, mark)) = marks.iter().find(|(marked, _)| marked == &symbol) {
-                        for (key, position) in &self.account.positions {
-                            if key.0 == symbol {
-                                liquidate.push((
-                                    std::sync::Arc::clone(&symbol),
-                                    key.1.clone(),
-                                    position.qty,
-                                    *mark,
-                                ));
-                            }
-                        }
+                        liquidate.push((std::sync::Arc::clone(&symbol), *mark));
                     }
                 }
                 (false, _) => {
@@ -1546,9 +1541,16 @@ impl Engine {
                 }
             }
         }
-        liquidate.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        let closes: Vec<_> = self
+            .positions_in_close_order()
+            .into_iter()
+            .filter_map(|((symbol, position_id), state)| {
+                let (_, mark) = liquidate.iter().find(|(breached, _)| breached == symbol)?;
+                Some((Symbol::clone(symbol), position_id.clone(), state.qty, *mark))
+            })
+            .collect();
         let mut originated = 0;
-        for (symbol, position_id, qty, mark) in liquidate {
+        for (symbol, position_id, qty, mark) in closes {
             let order = SubmitOrder {
                 client_order_id: self.next_liquidation_id(LIQUIDATION_ID_PREFIX, &symbol),
                 symbol,
@@ -1604,10 +1606,9 @@ impl Engine {
         for client_order_id in resting {
             events.extend(self.on_cancel(client_order_id, ts, false));
         }
-        let mut positions: Vec<_> = self
-            .account
-            .positions
-            .iter()
+        let positions: Vec<_> = self
+            .positions_in_close_order()
+            .into_iter()
             .filter(|(_, state)| !state.qty.is_zero())
             .map(|((symbol, position_id), state)| {
                 (
@@ -1618,7 +1619,6 @@ impl Engine {
                 )
             })
             .collect();
-        positions.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
         let mut originated = 0;
         for (symbol, position_id, qty, mark) in positions {
             let order = SubmitOrder {
@@ -1688,10 +1688,9 @@ impl Engine {
             );
             events.extend(self.on_cancel(client_order_id, ts, false));
         }
-        let mut positions: Vec<_> = self
-            .account
-            .positions
-            .iter()
+        let positions: Vec<_> = self
+            .positions_in_close_order()
+            .into_iter()
             .filter(|((position_symbol, _), state)| {
                 position_symbol.as_ref() != symbol && !state.qty.is_zero()
             })
@@ -1704,7 +1703,6 @@ impl Engine {
                 )
             })
             .collect();
-        positions.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
         for (position_symbol, position_id, qty, mark) in positions {
             tracing::info!(
                 symbol = %position_symbol,
@@ -2246,6 +2244,7 @@ impl Engine {
             venue_order_seq: 0,
             trade_seq: 0,
             position_seq: 0,
+            position_open_seq: 0,
             last_marks: HashMap::new(),
             last_readings: HashMap::new(),
             liquidation_seq: 0,
@@ -2278,18 +2277,9 @@ impl Engine {
     /// Advance `seq` and render it under the ledger's namespace:
     /// `<n>-<namespace>`, or bare `<n>` for a standalone engine.
     ///
-    /// The namespace trails the sequence, and that is load-bearing. The
-    /// liquidation paths sort positions by their id string, and a ledger may
-    /// hold venue-minted position ids beside caller-supplied ones. With the
-    /// sequence first, a comparison is decided by the sequence digits or by
-    /// the symbol before them, exactly as for the bare form, so close order
-    /// stays the same on every launch; a random namespace in front of the
-    /// sequence would let the draw decide which leg closes first. The one
-    /// residue: a caller-supplied id that itself starts with `<symbol>-<n>-`
-    /// does reach the namespace in a comparison, so its close order against a
-    /// minted id can differ between launches. Closing that needs a close-order
-    /// key independent of the id string. `venue_order_sequence` reads the
-    /// sequence back as the first component.
+    /// The namespace trails the sequence because `venue_order_sequence` reads
+    /// the sequence back as the first component. Close order does not read
+    /// these strings at all; see `PositionState::opened`.
     ///
     /// Exhaustion panics rather than saturating: a saturated counter mints the
     /// same id twice, which is the very reuse the namespace exists to prevent.
@@ -2323,6 +2313,34 @@ impl Engine {
             "{symbol}-{}",
             Self::mint(self.id_namespace.as_deref(), &mut self.position_seq)
         )
+    }
+
+    /// Draw the next `PositionState::opened` ordinal. Exhaustion panics for
+    /// the same reason `mint` does: a saturated counter would tie two
+    /// lifetimes and hand their order back to `HashMap` iteration.
+    pub(crate) fn next_position_open(&mut self) -> u64 {
+        self.position_open_seq = self
+            .position_open_seq
+            .checked_add(1)
+            .expect("a ledger exhausted its u64 position ordinal sequence");
+        self.position_open_seq
+    }
+
+    /// Every position row in close order: by symbol, then by the ordinal of
+    /// the lifetime it belongs to (`PositionState::opened`), so a hedging
+    /// ledger's legs come out in the order they opened whatever their ids.
+    ///
+    /// The one ordering rule for every path that walks the book: margin
+    /// liquidation, the risk flatten, off-river retirement and the snapshot.
+    /// Their minted `LQ-`/`RISK-` sequence, venue order ids, trade ids and
+    /// event order all follow from it, and the rows themselves sit in a
+    /// `HashMap`, so without it they would follow hash iteration.
+    fn positions_in_close_order(&self) -> Vec<(&(Symbol, Option<String>), &PositionState)> {
+        let mut rows: Vec<_> = self.account.positions.iter().collect();
+        rows.sort_by(|(left_key, left), (right_key, right)| {
+            (&left_key.0, left.opened).cmp(&(&right_key.0, right.opened))
+        });
+        rows
     }
 
     fn next_liquidation_id(&mut self, prefix: &str, symbol: &str) -> String {
@@ -2916,10 +2934,8 @@ impl Engine {
     }
 
     pub fn positions(&self) -> Vec<Position> {
-        let mut positions: Vec<Position> = self
-            .account
-            .positions
-            .iter()
+        self.positions_in_close_order()
+            .into_iter()
             .map(|((symbol, position_id), state)| Position {
                 symbol: std::sync::Arc::clone(symbol),
                 position_id: position_id.clone(),
@@ -2938,9 +2954,7 @@ impl Engine {
                         position_unrealized(def, state.qty, state.avg_px, state.mark_px)
                     }),
             })
-            .collect();
-        positions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-        positions
+            .collect()
     }
 
     pub fn open_orders(&self) -> &[OpenOrder] {
@@ -8392,12 +8406,14 @@ mod tests {
             let mut instrument = template.clone();
             instrument.symbol = symbol.into();
             engine.instruments.insert(symbol.into(), instrument);
+            let opened = engine.next_position_open();
             engine.account.positions.insert(
                 (Symbol::from(symbol), position_id),
                 crate::account::PositionState {
                     qty,
                     avg_px: Decimal::from(100),
                     mark_px: Decimal::from(100),
+                    opened,
                 },
             );
         }
@@ -8532,6 +8548,37 @@ mod tests {
             !warned.contains(&crate::account::SaturationKey::Symbol("USD".into())),
             "a currency warning must not consume the identically named symbol's key"
         );
+    }
+
+    /// Ten hedged legs on one symbol close in the order they opened, not in
+    /// the order their id strings sort. A string sort put `MNQ-10` second,
+    /// between `MNQ-1` and `MNQ-2`; the snapshot carried the same rule, so
+    /// both are pinned here.
+    #[test]
+    fn hedged_legs_close_in_the_order_they_opened() {
+        let mut e = futures_engine(100_000_000, MarginBreachAction::Refuse);
+        e.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        for leg in 1..=10 {
+            fill_future(&mut e, &format!("L{leg}"), Side::Buy, 1, 21_000);
+        }
+        let opened: Vec<String> = (1..=10).map(|leg| format!("MNQ-{leg}")).collect();
+        let snapshot: Vec<String> = e
+            .positions()
+            .into_iter()
+            .filter_map(|position| position.position_id)
+            .collect();
+        assert_eq!(snapshot, opened, "the snapshot lists legs in open order");
+
+        let out = e.liquidate_all(5);
+        let closed: Vec<String> = out
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                VenueMessage::OrderFilled(fill) => fill.position_id.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, opened, "the flatten closes legs in open order");
     }
 
     #[test]
@@ -13099,12 +13146,14 @@ mod tests {
     /// is the discrimination this fixture is chosen for. No coincidence of
     /// rounding can put the wrong formula on 5.
     fn inverse_position(engine: &mut Engine) {
+        let opened = engine.next_position_open();
         engine.account.positions.insert(
             (Symbol::from("XBTUSD"), None),
             crate::account::PositionState {
                 qty: Decimal::from(10),
                 avg_px: Decimal::from(100),
                 mark_px: Decimal::from(200),
+                opened,
             },
         );
     }

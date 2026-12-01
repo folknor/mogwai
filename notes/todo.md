@@ -631,14 +631,26 @@ classes.
   receiving no swept output. Binding should report failure, and a successful
   bind should gate resuming the ledger and accepting commands.
 
-- **Liquidation close order is lexical over position ids.** The margin
-  liquidation, risk flatten and off-river retirement paths sort positions by
-  `(symbol, position_id)` as strings, so a hedging ledger's `SYM-9-<ns>`
-  closes after its `SYM-10-<ns>`, and a caller-supplied id beginning
-  `SYM-<n>-` compares against the venue's random per-ledger namespace, so its
-  close order against a minted leg can differ between launches. Mint order is
-  not what decides which leg closes first. Needs a close-order key independent
-  of the id string, such as a per-ledger ordinal on the position.
+- **A caller-supplied hedged position id can merge with a minted one.** Under
+  hedging a supplied `position_id` keys the position verbatim and nothing
+  checks it against the venue-minted shape, so a caller that supplies
+  `SYM-1-<ns>` and a later anonymous submit that mints the same string book
+  into one row. Whether that happens depends on the ledger's random namespace,
+  so which positions exist can differ between launches. Either refuse a
+  supplied id in the minted shape or mint around ids already in the book.
+
+- **Margin breach sums follow hash order at the saturation boundary.** The
+  maintenance and unrealized totals in `apply_margin_breaches` fold
+  `account.positions` with saturating adds in `HashMap` order; with mixed
+  signs near the `Decimal` limits a different order saturates differently and
+  can flip the breach decision. Fold in `positions_in_close_order` order, or
+  sum in a wider type.
+
+- **`Engine::set_oms_type` on a live engine does not rekey its rows.**
+  Switching netting to hedging or back changes how `position_key_id` reads a
+  fill without migrating the stored `(symbol, position_id)` keys. The venue
+  sets the mode once per run before any fill; the standalone setter does not
+  say so or refuse a populated book.
 
 - **One residual divergence between the boat implementation and the glossary's
   Boat entry.** The two concrete divergences the cold review raised landed on

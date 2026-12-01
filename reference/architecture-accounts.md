@@ -569,7 +569,10 @@ successor's. There is no run-wide order ownership table and no broadcast
 fallback; a query reply needs no scoping either, since it is read from the
 asking account's own engine. Where the venue mints several such orders at
 once - a margin cascade, a risk flatten, an off-river retirement - it sorts the
-positions by symbol and position id before minting, because the sequence number
+positions by symbol and then by when each position opened - an ordinal the
+ledger draws at the booked fill that opens a position row, kept through adds,
+partial closes and flips and redrawn only after the row closes flat - before
+minting, because the sequence number
 in the `LQ-` or `RISK-` id, the venue order ids behind them, the trade ids and
 the event order all follow from that order, and the positions themselves are
 held in a `HashMap`. Determinism per binary covers the order of everything the
@@ -581,11 +584,10 @@ after the sequence in each venue order id, trade id, venue position id and
 with overwhelming probability, no two launches mint the same id. A host's
 nautilus cache outlives ledger resets, collections and venue relaunches, and
 it refuses a venue order id another client order owns and a trade id a
-retained position already holds. The namespace trails the sequence, so the
-sort above orders a ledger's venue-minted position ids the same way on every
-launch; a caller-supplied position id that itself begins `<symbol>-<n>-` can
-compare against the namespace and close in a different order on another
-launch. A
+retained position already holds. No ordering reads these strings: a hedging
+ledger's legs close in the order they opened whether their ids were minted or
+supplied by the caller, and the account snapshot lists positions in the same
+order. A
 resting order is one of two explicit states: a live limit or an untriggered
 conditional. Every resting limit
 carries a trigger price drawn once at submit from a seeded, volatility-scaled
