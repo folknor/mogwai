@@ -279,8 +279,9 @@ fn history_or_warn(
 /// the earliest and each scan judges only ticks after its own bound.
 ///
 /// The canonical river realization. A run-level `MarketRegime` fixes its tape
-/// identity, while `FlowSurge` mutates the live river so subscribed prints,
-/// history and trigger decisions agree.
+/// identity, and a `FlowSurge` arm names a river of its own through the
+/// `RiverKey`, so subscribed prints, history and trigger decisions on one key
+/// agree.
 ///
 /// Composed from the same `Rivers::history_source` the `/trades` cursor pages
 /// through, so the prints deciding a fill are the prints the consumer can fetch
@@ -667,8 +668,32 @@ mod tests {
 
     const TEST_ORIGIN: u64 = source::TAPE_ORIGIN_NS + 86_400_000_000_000;
 
+    /// One river index shared by every test here that only reads the clean
+    /// BTCUSDT river. A fresh `Rivers` walks a dev build from the tape origin
+    /// to `TEST_ORIGIN`, the end of the default one-day warmup and the only
+    /// tape production fills read, which cost each test a cold day walk and
+    /// made this module the lib binary's whole wall. Sharing is sound because
+    /// the river is a pure function of seed and config whatever checkpoints
+    /// exist, and every reader here positions with `Pushback::starting_at`,
+    /// which seeks to its start before anything counts a drain. A test whose
+    /// subject is cold reach, the registry, a measured wall, or a replay
+    /// budget that charges for checkpoint layout builds `super::test_rivers()`
+    /// fresh instead, as `vol_probe`, `read_market_latency_*` and
+    /// `every_configured_symbol_gets_its_own_chain` do; cold reach itself is
+    /// covered by the fresh-river tests in `source.rs`. The initializer warms
+    /// through the latest instant these tests read so one test pays the walk
+    /// and the rest take short checkpoint locks.
     fn profiles() -> std::sync::Arc<source::Rivers> {
-        super::test_rivers()
+        static SHARED: std::sync::OnceLock<std::sync::Arc<source::Rivers>> =
+            std::sync::OnceLock::new();
+        std::sync::Arc::clone(SHARED.get_or_init(|| {
+            let rivers = super::test_rivers();
+            let river = rivers.test_key("BTCUSDT");
+            rivers
+                .history_source(&river, Some(TEST_ORIGIN + 3_600_000_000_000))
+                .expect("warm the shared river");
+            rivers
+        }))
     }
 
     fn tape(start: u64) -> Box<dyn RiverSource> {
@@ -1058,7 +1083,7 @@ mod tests {
         // that only spans the neighbourhood of the answer cannot show why the
         // neighbours were rejected.
         const MULTIPLIERS: [f64; 7] = [0.001, 0.002, 0.005, 0.01, 0.1, 0.5, 1.0];
-        let profiles = profiles();
+        let profiles = super::test_rivers();
         let increment = profiles
             .profiles()
             .configured("BTCUSDT")
@@ -1197,7 +1222,7 @@ mod tests {
     #[ignore = "latency instrument"]
     fn read_market_latency_stays_within_submit_budget() {
         const INTERVAL_MS: u64 = 100;
-        let profiles = profiles();
+        let profiles = super::test_rivers();
         let base_ts = TEST_ORIGIN + 3_600_000_000_000;
         let cache = MarketReadingCache::for_symbol("BTCUSDT", &profiles);
         // The miss path is what a submit pays, and it is the only thing worth

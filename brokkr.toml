@@ -412,6 +412,26 @@ skip = [
     #
     # A measurement instrument, not a race: `vol_probe` walks millions of ticks.
     "vol_probe",
+    # The mogwai-data wall benches and the observation probe, measured
+    # 2026-12-01 at about 58 s of serial test time per sweep in this lane, near
+    # 20 s apiece, and the tail of the mogwai-data lib binary, which was the
+    # last binary in both gate lanes. The four benches time a release
+    # workload, so a dev wall says nothing. The probe only prints. What they
+    # assert beyond that is held by ordinary tests in the same modules: fill
+    # backend agreement by the `fill_paths` callers in `tape_rng.rs`, the
+    # batched quantile, exp and four-lane log bits by the vecmath
+    # `*_are_the_scalar_bits_*` tests, and the composed size draw by
+    # `decoration_is_one_draw_per_trade`. Only the long-stream volume of that
+    # exercise is given up. These are skipped because their workloads measure
+    # nothing in this lane, not to meet the per-test watchdog: a gate test is
+    # brought under that limit by making it cheaper or splitting it, never by
+    # skipping it. Run them by name, e.g.
+    # `brokkr test -p mogwai-data fill_walls --release`.
+    "realism_observation_unit_probe",
+    "packet_log_walls",
+    "size_transform_walls",
+    "sized_walk_walls",
+    "fill_walls",
     # A release-profile wall-clock contract, excluded from this debug lane
     # because that lane cannot validly evaluate it - not because the property
     # is being dropped. The debug binary measures latency for reasons that are

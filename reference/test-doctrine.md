@@ -314,10 +314,13 @@ These govern how much a green anything is worth.
   been pinning a readiness-record version two bumps stale, which killed every
   mode of it at boot with nothing to notice because nothing ran it. A change to
   a wire shape therefore owes a sweep of the scripts, not only of the crates.
-  The standing gate is `brokkr`'s `control-plane-shapes` script check, which
-  boots a venue and posts a body for every divergence kind - the point being
-  that it sends the thing rather than grepping for it, since the question is
-  what the venue accepts and only the venue can answer that.
+  The gate for this is the `control-plane-shapes` script check, which boots a
+  venue and posts a body for every divergence kind - the point being that it
+  sends the thing rather than grepping for it, since the question is what the
+  venue accepts and only the venue can answer that. It is disabled in
+  `brokkr.toml` at present, because it runs its own cargo build inside the
+  check, so the scripts are ungated until it returns: run
+  `scripts/smoke.py control-shapes` by hand after a wire change.
 - A finding transcribed from an older note is a hypothesis, not a defect: in
   the 2026-08-24 bugs arc eleven ledger entries proved stale on contact with
   the code, having been carried forward from notes the tree had already

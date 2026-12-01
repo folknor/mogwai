@@ -18,6 +18,62 @@ Where an older section names one of the eight harness targets listed under
 the invocation surface, the same loop is now a subcommand of `mogwai-bench`,
 run through its bench.
 
+## What keeps `brokkr check` short, and what enforces it
+
+The standing rules, each with the thing that holds it. The dated rows below
+are the history; this section is what is true now.
+
+- **No `opt-level` anywhere.** The AGENTS.md build-profiles ruling. A test too
+  slow in dev is made cheaper or split. Enforced by review only.
+- **One integration target per crate.** Each crate with integration tests
+  builds `tests/all.rs` with `autotests = false`; a test file is a module of
+  it. Enforced by convention in each `Cargo.toml`; nothing counts targets.
+- **The lane budget follows the cores.** `parallel = { budget = "cores" }` on
+  both sweeps in `brokkr.toml`, whose comment carries the measurement. The
+  lane stops scaling where a library binary's own slowest tests become the
+  tail, and a library's unit tests cannot be split into targets: the lever
+  there is making the slow tests cheaper, or moving one that needs only the
+  public surface into the crate's `all` target.
+- **Instruments do not run in the gate.** A source-ignored bench or probe -
+  a release wall measurement, a print-only observation, a minutes-long walk -
+  is in the gate's `skip` list by full name, with its reason beside it. The
+  tool refuses a skip entry that catches a live test (orphaned pair) or
+  matches nothing (dead filter). A gate test is never skipped to meet the
+  per-test watchdog.
+- **Script checks that build nothing run in the background stage**; text
+  scanners run before clippy, where they cost about a second and fail first.
+  Declared per entry in `brokkr.toml`.
+- **The source identity is read only at executable entry points.** The
+  `source-identity-only-at-entry-points` textlint.
+- **Wall regressions.** brokkr compares every full check against a per-host
+  baseline of clean passing runs and warns at 20 percent or 2 s over it (see
+  `brokkr man check runtime-budget`); `brokkr check-history --details` names
+  each lane's last binary and the slots it claimed. No `[test.check_runtime]`
+  limit is set, so an overrun warns and does not fail: the baseline is per
+  host and forms only from clean-tree runs.
+
+### Gate wall after skipping the data instruments, 2026-12-01
+
+12-core host, warm, `brokkr check --gate`. Before, both lanes ended on the
+`mogwai-data` lib binary (33.4 s workspace, 19.2 s instrumented), carrying
+four source-ignored wall benches and a probe worth about 58 s of serial test time
+per sweep. With them in the skip list:
+
+| | test workspace | test instrumented | test phase | gate |
+|---|---|---|---|---|
+| before | 33.4 s | 19.2 s | 52.7 s | 56.7 s to 1m01s |
+| skip only | 29.5 s | 9.1 s | 38.6 s | 42.8 s |
+| plus shared river | 25.3 s | 8.9 s | 34.2 s | 37.7 s |
+
+With the instruments skipped, the workspace lane's tail became the
+`mogwai-venue` lib binary, 29.3 s at one claimed slot: the arithmetic floor,
+nearly all of it `fills::tests`, each of which built a fresh river index and
+walked a dev build cold through the one-day warmup, often twice. Those tests
+now share one warmed index (the reasoning is at `profiles()` in
+`fills.rs`), and the tail is the `mogwai-data` lib again, 25.2 s at two
+claimed slots on the first warm run after the move - the allocator's weights
+had not yet settled, so read two more warm runs before judging it.
+
 ## The arrival kernel's cost cliff, 2026-08-19
 
 Priced to answer one question - whether an `ArrivalKernel::next_parent`
