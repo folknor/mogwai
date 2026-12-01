@@ -852,13 +852,22 @@ impl MogwaiExecutionClient {
                 mirror.account.bound,
             );
         }
-        let Some((event_id, admitted)) = handle_account_state(&state, &self.exec_context()) else {
+        let Some(forwarded) = handle_account_state(&state, &self.exec_context(), Some(dial)) else {
+            let mirror = lock_recover(&self.state, "exec state");
+            // Refused because the dial went away between the check above and
+            // admission: fail this attempt outright, never through the
+            // confirmed shortcut below, which says nothing about this dial.
+            ensure!(
+                Self::dial_still_live(&mirror.account, dial),
+                "account {} lost its socket while connecting; another connection may have \
+                 replaced it, so retry",
+                self.config.account_id,
+            );
             // Refused as not newer: the host already holds this capture or a
             // later one of the same ledger, from an earlier connect whose own
             // wait proved it applied. Nothing is owed.
             // Sound only against a capture an earlier wait saw nautilus apply;
             // `forwarded` moves at enqueue and proves nothing about the cache.
-            let mirror = lock_recover(&self.state, "exec state");
             if let (Some(order), Some((ledger, revision))) =
                 (&state.order, &mirror.account.confirmed)
                 && ledger == &order.ledger
@@ -871,14 +880,32 @@ impl MogwaiExecutionClient {
                 self.config.account_id
             );
         };
+        let (event_id, admitted) = (forwarded.event_id, forwarded.admitted);
         let deadline = tokio::time::Instant::now() + ACCOUNT_REGISTRATION_TIMEOUT;
         loop {
             let applied = self
                 .core
                 .cache()
                 .account_owned(&self.core.account_id)
-                .is_some_and(|account| account.events().iter().any(|e| e.event_id == event_id));
-            if applied {
+                .filter(|account| account.events().iter().any(|e| e.event_id == event_id));
+            if let Some(account) = applied {
+                if let Err(stale) = self.check_applied_account(&account, &forwarded) {
+                    // The cache read `connect` seeded from was stale: account
+                    // events a dropped predecessor (or a retired generation)
+                    // had already queued applied after it. The frame did not
+                    // do what it was built to, so nothing is confirmed or
+                    // established and the next attempt starts from a fresh
+                    // read of the now-drained cache. What the stale events
+                    // did to the host before this check is not undone here;
+                    // only a barrier on the host's connect-time dispatch
+                    // could prevent it.
+                    let mut mirror = lock_recover(&self.state, "exec state");
+                    mirror.account.currencies.extend(stale.currencies);
+                    mirror.account.established = None;
+                    mirror.account.forwarded = None;
+                    mirror.account.confirmed = None;
+                    anyhow::bail!("account {}: {}; retry", self.core.account_id, stale.reason);
+                }
                 if let Some(order) = &state.order {
                     let mut mirror = lock_recover(&self.state, "exec state");
                     mirror.account.confirmed = Some((order.ledger.clone(), order.revision));
@@ -920,6 +947,113 @@ impl MogwaiExecutionClient {
     /// board or drop between the answer and the release.
     fn dial_still_live(account: &AccountOrder, dial: u64) -> bool {
         account.dials == dial && account.live
+    }
+
+    /// Whether the host's account row, read once the connect-time pull is
+    /// seen applied, holds what that pull was built to leave there.
+    ///
+    /// `connect` builds a replacement from a cache read taken before the pull,
+    /// and account events a dropped predecessor client or this client's own
+    /// retired generation had already queued can apply after that read. The
+    /// exec channel is FIFO, so once the pull is applied every such event has
+    /// applied too, and its effect is visible here. No barrier this adapter
+    /// owns could be put in front of the read instead: nothing on the runner's
+    /// queue round-trips without mutating the account. So the check is of the
+    /// effect, not the cause, which also keeps it independent of event history
+    /// purging and of how many events the queue held:
+    ///
+    /// - every outcome: the row's type is the configured one, since nautilus
+    ///   applies by the cached type and a queued event can create the row;
+    /// - a replacement: a currency it did not carry is all zero (total, locked
+    ///   and free - a stale lock on a zero total is still stale), which fails
+    ///   when nautilus skipped the completeness flag for a later-stamped stale
+    ///   event or the currency was unknown to the read;
+    /// - a replacement on a margin account: both margin maps hold exactly the
+    ///   margins it carried. A non-empty replacement replaces them wholesale,
+    ///   but an empty one routes no margins at all, and a margin-only
+    ///   predecessor event leaves its rows standing. The currencies returned
+    ///   are seeded into the next attempt's zero rows, which is what makes its
+    ///   replacement non-empty and able to clear them.
+    fn check_applied_account(
+        &self,
+        account: &nautilus_model::accounts::AccountAny,
+        forwarded: &ForwardedAccount,
+    ) -> Result<(), StaleCache> {
+        use nautilus_model::accounts::AccountAny;
+        let cached_type = account_type_of(account);
+        if cached_type != self.config.account_type {
+            return Err(StaleCache {
+                reason: format!(
+                    "the host's cache holds it as a {cached_type:?} account, but this client is \
+                     configured for {:?}; nautilus applies states by the cached type",
+                    self.config.account_type
+                ),
+                currencies: Vec::new(),
+            });
+        }
+        if forwarded.admitted != Admitted::Replacement {
+            return Ok(());
+        }
+        let carried: std::collections::HashSet<Currency> = forwarded
+            .balances
+            .iter()
+            .map(|balance| balance.currency)
+            .collect();
+        let mut stale: Vec<String> = account
+            .balances()
+            .iter()
+            .filter(|(currency, balance)| {
+                !carried.contains(currency)
+                    && !(balance.total.is_zero()
+                        && balance.locked.is_zero()
+                        && balance.free.is_zero())
+            })
+            .map(|(currency, _)| currency.code.to_string())
+            .collect();
+        let mut margins_match = true;
+        if let AccountAny::Margin(margin) = account {
+            let per_instrument: Vec<&MarginBalance> = forwarded
+                .margins
+                .iter()
+                .filter(|row| row.instrument_id.is_some())
+                .collect();
+            let per_currency: Vec<&MarginBalance> = forwarded
+                .margins
+                .iter()
+                .filter(|row| row.instrument_id.is_none())
+                .collect();
+            margins_match = margin.margins.len() == per_instrument.len()
+                && margin.account_margins.len() == per_currency.len()
+                && per_instrument.iter().all(|row| {
+                    row.instrument_id
+                        .and_then(|id| margin.margins.get(&id))
+                        .is_some_and(|held| held == *row)
+                })
+                && per_currency.iter().all(|row| {
+                    margin
+                        .account_margins
+                        .get(&row.currency)
+                        .is_some_and(|held| held == *row)
+                });
+            if !margins_match {
+                stale.extend(
+                    margin
+                        .margins
+                        .values()
+                        .chain(margin.account_margins.values())
+                        .map(|row| row.currency.code.to_string()),
+                );
+            }
+        }
+        if stale.is_empty() && margins_match {
+            return Ok(());
+        }
+        Err(StaleCache {
+            reason: "account events queued before this connect applied after its cache read, so \
+                     the replacement left rows it was built to clear"
+                .to_owned(),
+            currencies: stale,
+        })
     }
 
     /// Snapshot the transport pieces one venue-truth query needs, cloneable
@@ -1612,15 +1746,10 @@ impl ExecutionClient for MogwaiExecutionClient {
             // not this config, and `host_applies` predicts refusals from the
             // config. A row retained under another type would make every
             // prediction about it wrong, in the unsafe direction too.
-            let cached_type = {
-                use nautilus_model::{accounts::AccountAny, enums::AccountType};
-                match &account {
-                    AccountAny::Margin(_) => AccountType::Margin,
-                    AccountAny::Cash(_) => AccountType::Cash,
-                    AccountAny::Betting(_) => AccountType::Betting,
-                    AccountAny::Wallet(_) => AccountType::Wallet,
-                }
-            };
+            // This read can be stale: events queued before it may still apply
+            // after it, which `check_applied_account` catches once the pull
+            // has applied behind them.
+            let cached_type = account_type_of(&account);
             ensure!(
                 cached_type == self.config.account_type,
                 "the host's cache already holds account {} as a {:?} account, but this client is \
@@ -1636,6 +1765,18 @@ impl ExecutionClient for MogwaiExecutionClient {
                     .keys()
                     .map(|currency| currency.code.to_string()),
             );
+            // A margin's currency too: a zero balance row for it is what makes
+            // an otherwise empty replacement non-empty, and only a non-empty
+            // one makes a margin account replace its margin maps.
+            if let nautilus_model::accounts::AccountAny::Margin(margin) = &account {
+                state.account.currencies.extend(
+                    margin
+                        .margins
+                        .values()
+                        .chain(margin.account_margins.values())
+                        .map(|row| row.currency.code.to_string()),
+                );
+            }
             if let Some(last) = account.last_event() {
                 state.account.ts_floor = state.account.ts_floor.max(last.ts_event);
             }
@@ -4061,7 +4202,7 @@ fn handle_exec_message_from(msg: VenueMessage, ctx: &ExecContext, reject_origin:
             }
         }
         VenueMessage::AccountState(state) => {
-            handle_account_state(&state, ctx);
+            handle_account_state(&state, ctx, None);
         }
         VenueMessage::Heartbeat { .. } => {
             tracing::trace!("ignoring venue heartbeat on execution path");
@@ -4464,12 +4605,158 @@ fn handle_order_filled(fill: &mogwai_protocol::OrderFilled, ctx: &ExecContext) {
     ctx.emit(|e| e.send_order_event(OrderEventAny::Filled(event)));
 }
 
-/// Admits and forwards one account snapshot, returning the id of the event
-/// handed to nautilus and how it was admitted, or `None` if it was refused.
+/// What `check_applied_account` found wrong with the host's row, and the
+/// currencies the next attempt's replacement must carry as zero rows.
+struct StaleCache {
+    reason: String,
+    currencies: Vec<String>,
+}
+
+/// The account type nautilus applies states by: the cached row's variant,
+/// which a config does not override.
+fn account_type_of(
+    account: &nautilus_model::accounts::AccountAny,
+) -> nautilus_model::enums::AccountType {
+    use nautilus_model::{accounts::AccountAny, enums::AccountType};
+    match account {
+        AccountAny::Margin(_) => AccountType::Margin,
+        AccountAny::Cash(_) => AccountType::Cash,
+        AccountAny::Betting(_) => AccountType::Betting,
+        AccountAny::Wallet(_) => AccountType::Wallet,
+    }
+}
+
+/// One account snapshot as handed to nautilus: the event's id, how it was
+/// admitted, and the rows it actually carried, which `establish_account`
+/// checks the host's cache against once the event is applied.
+struct ForwardedAccount {
+    event_id: UUID4,
+    admitted: Admitted,
+    balances: Vec<AccountBalance>,
+    margins: Vec<MarginBalance>,
+}
+
+/// The snapshot's margin rows as nautilus `MarginBalance`s, and whether every
+/// wire row is represented in them.
+///
+/// A row whose symbol has an instrument definition is forwarded under that
+/// instrument id. A row with none (a symbol this client never seeded, which
+/// an open instrument set makes ordinary rather than rare) is unattributed,
+/// and nautilus files unattributed rows in its cross-margin map keyed by
+/// currency alone with last-wins insertion, so two such rows in one currency
+/// would keep only the second. They are therefore folded here into one row
+/// per currency, each wire row converted on its own (the per-row rounding an
+/// attributed row gets) and the converted amounts summed with
+/// `Money::checked_add`, which refuses a sum outside the `Money` range. A
+/// bucket whose sum fails drops every row that contributed to it.
+fn margin_rows(
+    margins: &[mogwai_protocol::PostedMargin],
+    instruments: &HashMap<Symbol, InstrumentDef>,
+) -> (Vec<MarginBalance>, bool) {
+    let mut rows = Vec::new();
+    let mut kept = 0usize;
+    // Per currency code: the folded amounts (None once a sum failed) and how
+    // many wire rows contributed.
+    let mut unattributed: std::collections::BTreeMap<String, (Option<(Money, Money)>, usize)> =
+        std::collections::BTreeMap::new();
+    for margin in margins {
+        let converted = Currency::from_str(&margin.currency)
+            .map_err(|err| anyhow::anyhow!("currency unknown to nautilus: {err}"))
+            .and_then(|currency| {
+                let initial = convert::money(margin.initial, currency).context("initial")?;
+                let maintenance =
+                    convert::money(margin.maintenance, currency).context("maintenance")?;
+                Ok((initial, maintenance))
+            });
+        let (initial, maintenance) = match converted {
+            Ok(amounts) => amounts,
+            Err(err) => {
+                tracing::warn!(
+                    symbol = %margin.symbol,
+                    currency = %margin.currency,
+                    error = %err,
+                    "dropping margin row: not representable in nautilus"
+                );
+                continue;
+            }
+        };
+        // A margin row whose symbol cannot form an instrument id keeps the
+        // amount and drops only the attribution, which is what the
+        // absent-def case already does.
+        let instrument_id = instruments
+            .get(&margin.symbol)
+            .and_then(|def| convert::instrument_id(def).ok());
+        if instrument_id.is_none() {
+            let entry = unattributed
+                .entry(initial.currency.code.to_string())
+                .or_insert((
+                    Some((Money::zero(initial.currency), Money::zero(initial.currency))),
+                    0,
+                ));
+            entry.1 += 1;
+            entry.0 = entry.0.and_then(|(sum_initial, sum_maintenance)| {
+                Some((
+                    sum_initial.checked_add(initial)?,
+                    sum_maintenance.checked_add(maintenance)?,
+                ))
+            });
+            continue;
+        }
+        match MarginBalance::new_checked(initial, maintenance, instrument_id) {
+            Ok(balance) => {
+                rows.push(balance);
+                kept += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    symbol = %margin.symbol,
+                    currency = %margin.currency,
+                    error = %err,
+                    "dropping invalid margin balance"
+                );
+            }
+        }
+    }
+    for (code, (sum, contributors)) in unattributed {
+        match sum
+            .map(|(initial, maintenance)| MarginBalance::new_checked(initial, maintenance, None))
+        {
+            Some(Ok(balance)) => {
+                rows.push(balance);
+                kept += contributors;
+            }
+            Some(Err(err)) => tracing::warn!(
+                currency = %code,
+                contributors,
+                error = %err,
+                "dropping every unattributed margin row in this currency: the folded row is invalid"
+            ),
+            None => tracing::warn!(
+                currency = %code,
+                contributors,
+                "dropping every unattributed margin row in this currency: their sum is outside \
+                 the Money range"
+            ),
+        }
+    }
+    (rows, kept == margins.len())
+}
+
+/// Admits and forwards one account snapshot, returning what was handed to
+/// nautilus, or `None` if it was refused.
+///
+/// `pull_dial` is the dial a connect-time pull was checked against. It is
+/// asked again here, under the guard that admits and emits, because a check
+/// in an earlier hold leaves a window: the dial can close with `bound` still
+/// naming its ledger, the venue can then replace that ledger, and a pull of
+/// the dead ledger would otherwise be admitted as a replacement and reach
+/// nautilus before connect's own final check failed it. The pump passes
+/// `None`: a pushed frame belongs to whatever dial carried it.
 fn handle_account_state(
     state: &mogwai_protocol::AccountState,
     ctx: &ExecContext,
-) -> Option<(UUID4, Admitted)> {
+    pull_dial: Option<u64>,
+) -> Option<ForwardedAccount> {
     // The wire's account id is deliberately not compared against the configured
     // one here, and the difference matters more on this path than on the connect
     // path: this used to drop a snapshot whose label differed, so a venue and a
@@ -4527,30 +4814,10 @@ fn handle_account_state(
             }
         })
         .collect();
-    let instruments = lock_recover(&ctx.instruments, "instrument definitions");
-    let margins: Vec<MarginBalance> = state
-        .margins
-        .iter()
-        .filter_map(|margin| {
-            let currency = Currency::from_str(&margin.currency).ok()?;
-            let initial = convert::money(margin.initial, currency).ok()?;
-            let maintenance = convert::money(margin.maintenance, currency).ok()?;
-            // A margin row whose symbol cannot form an instrument id keeps the
-            // balance and drops only the attribution, which is what the
-            // absent-def case already does.
-            let instrument_id = instruments
-                .get(&margin.symbol)
-                .and_then(|def| convert::instrument_id(def).ok());
-            match MarginBalance::new_checked(initial, maintenance, instrument_id) {
-                Ok(balance) => Some(balance),
-                Err(err) => {
-                    tracing::warn!(symbol = %margin.symbol, error = %err, "dropping invalid margin balance");
-                    None
-                }
-            }
-        })
-        .collect();
-    drop(instruments);
+    let (margins, margins_whole) = {
+        let instruments = lock_recover(&ctx.instruments, "instrument definitions");
+        margin_rows(&state.margins, &instruments)
+    };
 
     // The guard is held through the emit below, not only through admission.
     // Admission orders snapshots against the watermark, but nautilus applies
@@ -4570,8 +4837,21 @@ fn handle_account_state(
     if !ctx.is_live() {
         return None;
     }
-    let whole = balances.len() == state.balances.len() && margins.len() == state.margins.len();
-    let applies = host_applies(ctx.account_type, &balances);
+    if let Some(dial) = pull_dial
+        && !MogwaiExecutionClient::dial_still_live(&mirror.account, dial)
+    {
+        tracing::warn!(
+            dial,
+            "dropping a connect-time account pull: the dial it was checked against is gone"
+        );
+        return None;
+    }
+    let whole = balances.len() == state.balances.len() && margins_whole;
+    // A pull establishes only after `establish_account` has seen it applied
+    // and checked what it left in the cache, so admission is told it may
+    // not; a background redial must not be told the ledger is held while
+    // that check is still pending.
+    let applies = pull_dial.is_none() && host_applies(ctx.account_type, &balances);
     let admitted = mirror.admit_account_snapshot(state.order.as_ref(), whole, applies)?;
     if admitted == Admitted::Degraded {
         tracing::warn!(
@@ -4580,8 +4860,9 @@ fn handle_account_state(
             balances_sent = state.balances.len(),
             margins_kept = margins.len(),
             margins_sent = state.margins.len(),
-            "forwarding a degraded account snapshot: it establishes nothing, and a dropped row \
-             keeps the host's previous value"
+            "forwarding a degraded account snapshot: it establishes nothing; a dropped balance \
+             row keeps the host's previous value, but a dropped margin contribution is absent \
+             from the margins a margin account replaces wholesale"
         );
     }
     let mut balances = balances;
@@ -4635,6 +4916,12 @@ fn handle_account_state(
     // realtime clock, which would silently replace the simulated stamp - so the
     // witness, not the return value, is what reports sink loss on this path.
     let event_id = UUID4::new();
+    let forwarded = ForwardedAccount {
+        event_id,
+        admitted,
+        balances: balances.clone(),
+        margins: margins.clone(),
+    };
     let account_state = NautilusAccountState::new(
         ctx.account_id,
         ctx.account_type,
@@ -4649,7 +4936,7 @@ fn handle_account_state(
     .with_info((!info.is_empty()).then(|| Params::new(info.into_iter().collect())));
     ctx.emit(|e| e.send_account_state(account_state));
     drop(mirror);
-    Some((event_id, admitted))
+    Some(forwarded)
 }
 
 /// Whether a host account of `account_type` is known to apply a state carrying
@@ -4919,6 +5206,48 @@ mod tests {
             cache,
         );
         MogwaiExecutionClient::new(core, config)
+    }
+
+    /// Nautilus keys unattributed margin rows by currency alone with last-wins
+    /// insertion, so two symbols with no definition settling in one currency
+    /// must reach it as one row carrying both amounts, and still count as a
+    /// whole frame.
+    #[test]
+    fn unattributed_margin_rows_in_one_currency_fold_into_their_sum() {
+        let row = |symbol: &str, initial: i64, maintenance: i64| mogwai_protocol::PostedMargin {
+            symbol: symbol.into(),
+            currency: "USD".to_owned(),
+            initial: rust_decimal::Decimal::from(initial),
+            maintenance: rust_decimal::Decimal::from(maintenance),
+        };
+        let (rows, whole) =
+            margin_rows(&[row("AAA", 100, 80), row("BBB", 50, 40)], &HashMap::new());
+        assert!(whole, "every wire row is represented in the fold");
+        assert_eq!(rows.len(), 1, "one cross-margin row per currency: {rows:?}");
+        assert_eq!(rows[0].instrument_id, None);
+        assert_eq!(
+            rows[0].initial.as_decimal(),
+            rust_decimal::Decimal::from(150)
+        );
+        assert_eq!(
+            rows[0].maintenance.as_decimal(),
+            rust_decimal::Decimal::from(120)
+        );
+    }
+
+    /// A margin row nautilus cannot represent is dropped and makes the frame
+    /// degraded.
+    #[test]
+    fn an_unrepresentable_margin_row_degrades_the_frame() {
+        let rows = [mogwai_protocol::PostedMargin {
+            symbol: "AAA".into(),
+            currency: "NOT-A-CURRENCY".to_owned(),
+            initial: rust_decimal::Decimal::ONE,
+            maintenance: rust_decimal::Decimal::ONE,
+        }];
+        let (kept, whole) = margin_rows(&rows, &HashMap::new());
+        assert!(kept.is_empty());
+        assert!(!whole);
     }
 
     /// Two mogwai clients on one host account row cannot order their account
@@ -5551,9 +5880,8 @@ mod tests {
 
     /// An older capture must not roll back a newer degraded one.
     ///
-    /// A degraded snapshot (a row dropped as unrepresentable) is forwarded and
-    /// applied as an upsert, so the rows it did carry are the newest the host
-    /// holds. It once left the ordering frontier where it was, so a whole
+    /// A degraded snapshot (a row dropped as unrepresentable) is forwarded,
+    /// and the rows it did carry are the newest the host holds. It once left the ordering frontier where it was, so a whole
     /// capture of an earlier revision that reorder havoc delivered after it was
     /// admitted and overwrote those rows with older values. Ordering now moves
     /// over every forwarded frame; only establishment waits for a whole one.

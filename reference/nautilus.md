@@ -173,7 +173,21 @@ The split is absolute:
   only when `connect` observes it applied). A degraded replacement (a row
   dropped as unrepresentable) is forwarded as an upsert and the replacement
   stays owed until a whole one lands, as does one a cash account will refuse.
-  A row dropped as unrepresentable leaves the previous value standing.
+  A balance row dropped as unrepresentable leaves that currency's previous
+  value standing, since balances are upserted. A margin row dropped as
+  unrepresentable does not: a margin account replaces both margin maps
+  wholesale on any state carrying a balance or margin row, so the dropped
+  contribution is simply absent afterwards (an instrument's entry gone, or a
+  currency's cross-margin bucket holding only the rows that survived). Only a
+  frame left with no rows at all keeps the previous maps, because nautilus
+  routes no margins for it. Keeping a dropped margin would need a verified
+  per-ledger baseline of what the host holds, which the adapter does not have
+  off the runner's thread. After the connect-time pull applies, `connect`
+  checks that a replacement left what it was built to leave (the account type,
+  no non-zero currency it did not carry, and on a margin account exactly the
+  margins it carried) and fails retryably otherwise: account events a dropped
+  predecessor client had already queued can apply after the cache read the
+  replacement was built from.
   `generate_account_state` is refused: a host-built state carries no snapshot
   order and would outrank the venue's captures. One mogwai execution client
   writes a given account row; a second on the same cache and account id is
@@ -266,7 +280,9 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    `Some` row to its per-instrument map and a `None` row to its cross-margin
    map keyed by currency, and replaces both wholesale on every state that
    carries any balance or margin row. Two `None` rows in one currency
-   therefore collapse to the last. Balance rows are upserted by default, with
+   would therefore collapse to the last, so the adapter folds its
+   unattributed rows (a symbol it holds no definition for) into one row per
+   currency carrying their sum before it builds the state. Balance rows are upserted by default, with
    omitted currencies zeroed for a current state marked complete (see the
    money section).
 5. **Margin is two authorities that never meet.** The venue's reported margins

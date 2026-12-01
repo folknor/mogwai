@@ -381,13 +381,16 @@ placing an order. The capture is subject to havoc like any frame, and a socket
 naming the ledger it boards gets nothing, so a reconnect does not heal an
 account update a `DropNextAccountUpdate` was armed to lose.
 
-`account.risk` is always present on this answer, policed or not. It publishes
-equity, the ratcheted peak, the day's opening equity, whatever
+`account.risk` is always present on this answer for a policed account. It
+publishes equity, the ratcheted peak, the day's opening equity, whatever
 thresholds and remaining budgets the policy defines, the position cap and any
 breach that has fired. Every decimal in it is string-spelled, and a numeric
 spelling is refused on decode. An unpoliced account still reports its equity
-when it holds exactly one currency, since that is the one number an evaluator
-wants whether or not anything is enforced.
+when it holds exactly one currency and the venue can value it in that
+currency, since that is the one number an evaluator wants whether or not
+anything is enforced. Otherwise the block is absent: absence means the venue
+did not value the account, never that it is worth nothing, and a valuation
+that comes out at zero is reported as zero.
 
 The audience for the pulled answer is the evaluator: without these numbers a run
 that ended flat having spent ninety percent of its budget is indistinguishable

@@ -92,10 +92,6 @@ fn a_pulled_account_snapshot_is_labeled_venue_clock() {
     let snapshot: mogwai_protocol::http::AccountSnapshot = serde_json::from_str(&body)
         .unwrap_or_else(|err| panic!("the account body is an AccountSnapshot: {err}: {body}"));
     assert_eq!(snapshot.clock, mogwai_protocol::http::ClockAxis::Venue);
-    assert!(
-        snapshot.account.risk.is_some(),
-        "the pulled account always carries its risk block: {body}"
-    );
 }
 
 #[test]
@@ -2593,13 +2589,19 @@ fn an_account_naming_no_policy_is_unpoliced() {
     let venue = spawn(&["--config", &fast_config()]);
     let (status, body) = http_get(&venue.http_base(), "/account");
     assert_eq!(status, 200, "the default account answers: {body}");
-    // `snapshot_risk` fails by name if the risk block is absent.
-    let risk = snapshot_risk(&body);
+    // The default account holds USD and USDT and names no policy currency,
+    // so the venue has no one currency to value it in. It used to publish a
+    // risk block with an equity of zero, which reads as an account worth
+    // nothing; absence is the only honest answer.
+    let snapshot = snapshot(&body);
     assert!(
-        risk.trailing_threshold.is_none() && risk.daily_remaining.is_none(),
-        "an unpoliced account states no thresholds: {body}"
+        snapshot.account.balances.len() > 1,
+        "the fixture this test relies on holds several currencies: {body}"
     );
-    assert!(risk.breached.is_none(), "nothing to breach: {body}");
+    assert!(
+        snapshot.account.risk.is_none(),
+        "an unpoliced account the venue cannot value publishes no risk block: {body}"
+    );
 }
 
 /// The 2026-08-02 defect, stated positively. A divergence armed over the
@@ -3609,7 +3611,8 @@ fn balance_total(body: &str, currency: &str) -> rust_decimal::Decimal {
     rows[0].total
 }
 
-/// The risk block of a `GET /account` body, which every pulled account carries.
+/// The risk block of a `GET /account` body, which every policed account and
+/// every unpoliced one the venue can value carries.
 fn snapshot_risk(body: &str) -> mogwai_protocol::risk::RiskState {
     snapshot(body)
         .account

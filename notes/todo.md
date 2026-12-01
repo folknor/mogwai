@@ -583,13 +583,6 @@ classes.
   expiry, but the strategy is still owed the information. Whether the wire
   carries a halt or close the adapter could translate is the first question.
 
-- **A cross-margin fallback row can collapse another.** A margin row whose
-  symbol has no known definition is forwarded with `instrument_id` None, which
-  nautilus files under its cross-margin map keyed by currency, replaced per
-  state. Two such rows, or one beside a genuine cross-margin row, in one
-  currency keep only the last. Rare, since a margin row names a symbol the
-  adapter normally holds a definition for.
-
 - **`ExecutionClient::calculate_commission` is not overridden.** Nautilus asks
   it for the commission on a fill that reconciliation infers rather than
   receives; the default answers none, so an inferred fill on a mogwai order
@@ -987,43 +980,37 @@ classes.
   `reported = true`, including one that dropped a balance row. Read but not
   exercised: `CashAccount::apply` clears its per-instrument locks when the
   state is reported and carries any balances, so a partial snapshot could
-  clear locks for currencies it did not carry. Margin rows are dropped silently
-  on an unrepresentable amount and have no repair counterpart to the one
-  balance rows now have in `balance_row`. Both want a test before any change.
+  clear locks for currencies it did not carry. Margin rows dropped on an
+  unrepresentable amount have no repair counterpart to the one balance rows
+  have in `balance_row`. Both want a test before any change.
 
-- **A connect can read the cache before a predecessor's queued account events
-  apply.** `connect` seeds its replacement bookkeeping (currencies, `ts_floor`)
-  and checks the cached account type from the host's cache, but account events
-  a dropped predecessor client - or this client's own retired generation -
-  had already enqueued may still be in the runner's queue. Applied after the
-  read, one can add a currency the replacement then fails to zero, or stamp
-  later than the replacement so nautilus skips its completeness flag, and
-  `connect` still observes its own pull applied and establishes the ledger.
-  The one-writer claim fences future enqueues, not ones already queued.
-  Closing it needs a drain or acknowledged barrier on the runner's queue
-  before the cache read.
+- **Queued predecessor account events are detected after they apply, not
+  prevented.** Events a dropped predecessor client (or a retired generation)
+  had queued can apply after `connect`'s cache read; `connect` now checks the
+  effect once its pull has applied (`check_applied_account`) and fails
+  retryably, but the host has briefly held the stale rows, and a wrong-typed
+  row created by such an event has already had the pull applied through it.
+  Prevention needs an acknowledged barrier on the host's connect-time
+  dispatch path; nothing on the exec channel round-trips without mutating the
+  account. An upstream ask, if anyone needs it closed.
 
-- **A degraded snapshot that drops a margin row deletes that margin from the
-  host.** `MarginAccount::apply` replaces both margin maps wholesale on any
-  non-empty state, so a margin row `handle_account_state` cannot convert is
-  not "left at its previous value" the way a dropped balance row is: it is
-  removed. The adapter could substitute the cached row, but the cache is not
-  reachable off the runner.
+- **A dropped margin row cannot be kept at its previous value.** A margin
+  account replaces both maps on any non-empty state, so an unrepresentable
+  margin contribution is absent afterwards (now stated in
+  `reference/nautilus.md`). Keeping it needs a verified per-ledger baseline of
+  what the host holds; a per-client mirror of forwarded rows is not one (a
+  fresh client inherits rows it never forwarded).
 
-- **Two uncached symbols settling in one currency collide in the host's
-  margin map.** A margin row whose symbol has no instrument definition is sent
-  with no instrument id, and nautilus files unattributed rows by currency
-  alone, so the second overwrites the first in iteration order.
-
-- **`establish_account` checks the dial and admits its pull under two
-  separate guard holds.** A redial between them lets a pull read against the
-  previous dial be admitted and emitted before the final barrier check fails
-  the connect.
-
-- **The unpoliced `GET /account` equity falls back to zero.** `risk_state`
-  reports `unwrap_or_default()` when the account holds no single valuable
-  currency, which reads as an account worth nothing rather than one the venue
-  could not value.
+- **The unpoliced `GET /account` valuation picks its denomination by held
+  currency, not by coverage.** The block is now omitted rather than zeroed
+  when no currency is chosen or valuation fails, but: a spot account holding
+  USDT and BTC is omitted although the engine can value the BTC in USDT; an
+  explicit policy currency can yield a partial valuation, since
+  `valuation_in` skips positions settling elsewhere; a flat account with zero
+  cash is omitted rather than valued at zero; and an unpoliced ledger opened
+  with mixed balances anchors `peak_equity` and `day_open_equity` on a
+  mixed-unit sum (`opening_equity` in `run.rs`), which `preview_state` then
+  publishes beside a single-currency equity.
 
 - **The adapter synthesizes a terminal rejection for a write it cannot prove
   undelivered.** A receipt can outlive writer teardown after the bytes reached

@@ -1478,7 +1478,7 @@ pub(crate) async fn account(
             (account, risk)
         }
     };
-    account.risk = Some(risk);
+    account.risk = risk;
     Json(AccountSnapshot {
         clock: ClockAxis::Venue,
         account,
@@ -1540,24 +1540,27 @@ pub(crate) fn stamp_account_risk(account_state: &crate::run::Account, events: &m
 /// A policed account reports its ledger's last consumed reading, as its frames
 /// do. An unpoliced account still reports a live equity, which is the one
 /// number an evaluator wants whether or not anything is enforced against it.
-/// With no policy currency there is nothing to compute it in, so it reports
-/// the settlement currency's balance only when exactly one is held.
+/// With no policy currency there is nothing to compute it in, so it is valued
+/// in the one currency held when exactly one is.
+///
+/// When no currency is chosen, or the engine cannot value the account in it,
+/// the block is absent: `equity` is a plain decimal, and a zero there would
+/// read as an account worth nothing rather than one the venue did not value.
+/// A valuation that succeeds at zero is still reported as zero.
 fn risk_state(
     engine: &mogwai_engine::Engine,
     ledger: &crate::risk::RiskLedger,
     account: &AccountState,
-) -> mogwai_protocol::risk::RiskState {
+) -> Option<mogwai_protocol::risk::RiskState> {
     if !ledger.is_unpoliced() {
-        return ledger.state();
+        return Some(ledger.state());
     }
     let currency = ledger
         .currency()
         .map(str::to_owned)
-        .or_else(|| sole_currency(account));
-    let equity = currency
-        .and_then(|currency| crate::risk::equity_in(engine, &currency))
-        .unwrap_or_default();
-    ledger.preview_state(equity)
+        .or_else(|| sole_currency(account))?;
+    let equity = crate::risk::equity_in(engine, &currency)?;
+    Some(ledger.preview_state(equity))
 }
 
 /// The one currency an account holds, or `None` if it holds none or several.
@@ -3623,5 +3626,52 @@ mod calendar_tests {
             Err(OrderOutcome::NotAdmitted(_)) => "NotAdmitted",
             Err(OrderOutcome::Diagnostic(_)) => "Diagnostic",
         }
+    }
+}
+
+#[cfg(test)]
+mod risk_state_tests {
+    use super::*;
+    use mogwai_engine::EngineConfig;
+    use mogwai_protocol::risk::AccountPolicy;
+    use rust_decimal::Decimal;
+    use std::collections::HashMap;
+
+    fn engine(balances: &[(&str, i64)]) -> mogwai_engine::Engine {
+        mogwai_engine::Engine::build(EngineConfig {
+            account_id: mogwai_protocol::AccountId::parse("TEST-001").unwrap(),
+            instruments: Vec::new(),
+            balances: balances
+                .iter()
+                .map(|(currency, amount)| ((*currency).to_owned(), Decimal::from(*amount)))
+                .collect::<HashMap<_, _>>(),
+            fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
+        })
+    }
+
+    /// An unpoliced account the venue cannot choose a currency for publishes
+    /// no risk block rather than an equity of zero, which would read as an
+    /// account worth nothing.
+    #[test]
+    fn an_unpoliced_account_with_no_single_currency_publishes_no_risk_block() {
+        let mut engine = engine(&[("USD", 10_000), ("EUR", 5_000)]);
+        let ledger = crate::risk::RiskLedger::new(AccountPolicy::default(), Decimal::ZERO, 0);
+        let account = engine.account_snapshot(0);
+        assert!(
+            risk_state(&engine, &ledger, &account).is_none(),
+            "an unvalued unpoliced account must not report an equity"
+        );
+    }
+
+    /// The same account holding one currency is valued in it.
+    #[test]
+    fn an_unpoliced_account_holding_one_currency_reports_its_equity() {
+        let mut engine = engine(&[("USD", 10_000)]);
+        let ledger = crate::risk::RiskLedger::new(AccountPolicy::default(), Decimal::ZERO, 0);
+        let account = engine.account_snapshot(0);
+        let risk = risk_state(&engine, &ledger, &account).expect("valued in its one currency");
+        assert_eq!(risk.equity, Decimal::from(10_000));
     }
 }

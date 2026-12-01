@@ -183,14 +183,13 @@ impl AccountQuery {
 ///
 /// Field order is wire order, because `serde_json` writes fields as declared.
 ///
-/// Risk rides inside the account as [`crate::AccountState::risk`], always
-/// `Some` on this body, rather than as a sibling here. `AccountState` is also
-/// the pushed frame's payload, where `None` is meaningful (an unpoliced
-/// account's frame reports no budget), so the field stays optional on the type;
-/// a required sibling on this body would leave the nested account carrying a
-/// second `risk` slot that must always be absent, two spellings of one fact
-/// kept apart by convention. The venue always sets it here because an
-/// evaluator wants an unpoliced account's equity too.
+/// Risk rides inside the account as [`crate::AccountState::risk`] rather than
+/// as a sibling here, so there is one `risk` slot, not two kept apart by
+/// convention. On this body it is always set for a policed account, and for
+/// an unpoliced one whenever the venue can value it (an evaluator wants an
+/// unpoliced account's equity too); it is absent for an unpoliced account the
+/// venue could not value, because the block's `equity` has no spelling for
+/// "not valued" and a zero would claim the account is worth nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountSnapshot {
