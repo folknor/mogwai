@@ -163,13 +163,24 @@ a fresh position id that cannot refer to an existing position.
 
 A hedging order may supply any `position_id` of its own, with one exception:
 it may not claim an id the venue has yet to mint. Venue-assigned ids take the
-form `<symbol>-<n>-<namespace>`, and a supplied id in that form, under the
-ledger's own namespace, for a sequence the ledger has not reached, is rejected
-with "position_id is in the venue-minted form for a sequence not yet minted".
-Without that, the venue's later anonymous order minting the same id would book
-into the consumer's position. Echoing back an id the venue has already
-assigned - which is how a reduce-only order names its position - is always
-allowed.
+form `VP-<n>-<namespace>`, at most 37 bytes and so always within the 64-byte
+`position_id` cap; the sequence is shared by every symbol on the ledger, so
+the id names no symbol. A supplied id in that form, under the ledger's own
+namespace, for a sequence the ledger has not reached, is rejected on any
+symbol with "position_id is in the venue-minted form for a sequence not yet
+minted". Without that, the venue's later anonymous order minting the same id
+would book into the consumer's position. Echoing back an id the venue has
+already assigned - which is how a reduce-only order names its position - is
+always allowed. So is supplying an already-assigned id on a different symbol:
+the venue keeps the two rows apart by symbol, but a nautilus host keys a
+position by its id alone and would see one position, so reusing an id across
+symbols is the consumer's choice to avoid.
+
+The prefix is `VP-` rather than `P-` because nautilus treats a `PositionId`
+beginning `P-` as a virtual position and books a hedging flip onto a freshly
+generated id. The venue's own reduce-only closes mint client order ids of the
+same shape, `LQ-<n>-<namespace>` for a margin liquidation and
+`RISK-<n>-<namespace>` for an account-policy flatten.
 
 Set it in your run config:
 

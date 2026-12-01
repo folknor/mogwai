@@ -34,9 +34,11 @@ use rust_decimal::Decimal;
 
 mod account;
 mod divergence;
+mod exact_sum;
 mod orders;
 
-use account::{Account, PositionState, Warned};
+use account::{Account, PositionState, SaturationKey, Warned};
+use exact_sum::ExactSum;
 
 /// Upper bound on the engine-side armed-divergence queue.
 ///
@@ -233,6 +235,36 @@ pub const DEFAULT_LIQUIDATION_BAND_TICKS: u32 = 200;
 pub const LIQUIDATION_ID_PREFIX: &str = "LQ-";
 /// The account-policy flatten's prefix. See `RESERVED_ID_PREFIXES`.
 pub const RISK_FLATTEN_ID_PREFIX: &str = "RISK-";
+/// The prefix of a venue-minted hedging position id, `VP-<n>-<namespace>`.
+///
+/// Not `P-`: nautilus reads a `PositionId` starting with `P-` as a virtual
+/// position (`PositionId::is_virtual`) and books a hedging flip onto a freshly
+/// generated id, where a venue id keeps the fill's own. The minted id once led
+/// with the symbol, which put any symbol beginning `P-` on that path and made
+/// the id up to 67 bytes - past `MAX_ECHOED_ID_LEN`, so a consumer echoing it
+/// on a reduce-only order was refused at ingress. The row key already carries
+/// the symbol and the sequence is ledger-wide, so the symbol added nothing.
+pub const VENUE_POSITION_ID_PREFIX: &str = "VP-";
+
+/// The widest id `Engine::mint` renders under `prefix`: the prefix, a u64 in
+/// decimal, a hyphen and the longest namespace.
+const fn widest_minted_id(prefix: &str) -> usize {
+    prefix.len() + 20 + 1 + mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
+}
+
+// Every venue-minted id a consumer may echo back must fit the ingress cap,
+// by construction rather than by how far a run's sequences happen to reach.
+// The wire's byte bounds charge an id at `MAX_ECHOED_ID_LEN` times the escape
+// factor, and a minted id is unescaped ASCII, so this also keeps the frame
+// bounds honest; the old symbol-led forms never exceeded those, only the cap.
+const _: () = {
+    assert!(widest_minted_id(VENUE_POSITION_ID_PREFIX) <= mogwai_protocol::MAX_ECHOED_ID_LEN);
+    assert!(widest_minted_id(LIQUIDATION_ID_PREFIX) <= mogwai_protocol::MAX_ECHOED_ID_LEN);
+    assert!(widest_minted_id(RISK_FLATTEN_ID_PREFIX) <= mogwai_protocol::MAX_ECHOED_ID_LEN);
+    assert!(widest_minted_id("V-") <= mogwai_protocol::MAX_ECHOED_ID_LEN);
+    assert!(widest_minted_id("T-") <= mogwai_protocol::MAX_ECHOED_ID_LEN);
+};
+
 /// See `LIQUIDATION_ID_PREFIX`.
 pub const RESERVED_ID_PREFIXES: [&str; 2] = [LIQUIDATION_ID_PREFIX, RISK_FLATTEN_ID_PREFIX];
 
@@ -283,16 +315,40 @@ impl MarginPolicy {
         self.required(self.maintenance_per_contract, def, qty, px)
     }
 
+    /// [`MarginPolicy::maintenance`], `None` where the arithmetic overflowed
+    /// rather than the requirement clamped to `Decimal::MAX`. The ledger's
+    /// position walks read this through `Engine::maintenance_term`, which
+    /// clamps and warns, so no maintenance clamp on a held position is silent.
+    #[must_use]
+    pub fn maintenance_checked(
+        &self,
+        def: &InstrumentDef,
+        qty: Decimal,
+        px: Decimal,
+    ) -> Option<Decimal> {
+        self.required_checked(self.maintenance_per_contract, def, qty, px)
+    }
+
     fn required(&self, rate: Decimal, def: &InstrumentDef, qty: Decimal, px: Decimal) -> Decimal {
+        self.required_checked(rate, def, qty, px)
+            .unwrap_or(Decimal::MAX)
+    }
+
+    fn required_checked(
+        &self,
+        rate: Decimal,
+        def: &InstrumentDef,
+        qty: Decimal,
+        px: Decimal,
+    ) -> Option<Decimal> {
         match self.basis {
-            MarginBasis::PerContract => rate.saturating_mul(qty.abs()),
+            MarginBasis::PerContract => rate.checked_mul(qty.abs()),
             // Through `notional`, so an `Inverse` contract's requirement is
             // computed in its settlement asset rather than in the currency it
             // happens to be quoted in.
             MarginBasis::Notional => def
                 .notional(qty.abs(), px)
-                .and_then(|notional| notional.checked_mul(rate))
-                .unwrap_or(Decimal::MAX),
+                .and_then(|notional| notional.checked_mul(rate)),
         }
     }
 }
@@ -374,83 +430,6 @@ fn position_unrealized(
     )
 }
 
-/// An exact, order-free sum of `Decimal` terms.
-///
-/// `Decimal` addition is neither associative at its 96-bit mantissa (a term
-/// below the running sum's precision is rounded away) nor at its range
-/// boundary (a saturating fold of `MAX`, `1`, `-MAX` gives zero where the
-/// exact sum is one), so a fold over a `HashMap` gives a different answer per
-/// iteration order, and the ledger's rows sit in one whose order differs per
-/// launch. This accumulates every term exactly instead.
-///
-/// The value is `hi * 2^96 + lo + frac / 10^28`, with `lo` normalized into
-/// `[0, 2^96)` and `frac` into `[0, 10^28)` after every term. A term splits
-/// into its integer part (below `2^96`) and its fraction lifted to scale 28
-/// (below `10^28`), so every intermediate fits an `i128` with room to spare,
-/// and `hi` moves by at most one per term: it cannot leave the `i64` range
-/// before the ledger holds more terms than an address space can index.
-/// With both lower limbs nonnegative, the sum is negative exactly when `hi`
-/// is.
-#[derive(Debug, Default, Clone, Copy)]
-struct ExactSum {
-    hi: i64,
-    lo: i128,
-    frac: i128,
-}
-
-impl ExactSum {
-    const FRAC_ONE: i128 = 10_i128.pow(28);
-    const LO_RADIX: i128 = 1_i128 << 96;
-
-    fn add(&mut self, term: Decimal) {
-        let scale = term.scale();
-        let unit = 10_i128.pow(scale);
-        let mantissa = term.mantissa();
-        self.frac += (mantissa % unit) * 10_i128.pow(28 - scale);
-        self.lo += mantissa / unit + self.frac.div_euclid(Self::FRAC_ONE);
-        self.frac = self.frac.rem_euclid(Self::FRAC_ONE);
-        let carry = self.lo.div_euclid(Self::LO_RADIX);
-        self.lo = self.lo.rem_euclid(Self::LO_RADIX);
-        self.hi += i64::try_from(carry).expect("one term carries at most one limb");
-    }
-
-    fn sub(&mut self, term: Decimal) {
-        self.add(-term);
-    }
-
-    fn is_negative(&self) -> bool {
-        self.hi < 0
-    }
-
-    /// The sum as a `Decimal`, clamped to its range and rounded once.
-    ///
-    /// Deterministic because the limbs are: the one rounding step is a single
-    /// `checked_add` of an integer and a scale-28 fraction, both canonical.
-    fn to_decimal_saturating(self) -> Decimal {
-        let decimal = |int: i128, frac: i128| {
-            Decimal::try_from_i128_with_scale(int, 0)
-                .ok()
-                .and_then(|int| int.checked_add(Decimal::from_i128_with_scale(frac, 28)))
-        };
-        match self.hi {
-            0 => decimal(self.lo, self.frac).unwrap_or(Decimal::MAX),
-            -1 => {
-                // Negate into a positive magnitude, borrowing across the
-                // fraction, so `-0.1` and values just inside `Decimal::MIN`
-                // convert rather than clamp.
-                let (int, frac) = if self.frac == 0 {
-                    (Self::LO_RADIX - self.lo, 0)
-                } else {
-                    (Self::LO_RADIX - self.lo - 1, Self::FRAC_ONE - self.frac)
-                };
-                decimal(int, frac).map_or(Decimal::MIN, |magnitude| -magnitude)
-            }
-            hi if hi > 0 => Decimal::MAX,
-            _ => Decimal::MIN,
-        }
-    }
-}
-
 /// What one position row contributes to the collateral the maintenance test
 /// measures, on top of the settlement cash balance.
 ///
@@ -464,18 +443,16 @@ impl ExactSum {
 /// marks (a freshly opened row starts at its fill price), which `valuation_at`
 /// honours too. Any other class contributes nothing, as `unrealized_pnl`
 /// answers zero for it.
-fn row_collateral(def: &InstrumentDef, position: &PositionState) -> Decimal {
+///
+/// `None` where the arithmetic overflowed; `Engine::collateral_term` clamps
+/// that toward the row's sign and warns.
+fn row_collateral_checked(def: &InstrumentDef, position: &PositionState) -> Option<Decimal> {
     if def.class.is_equity() {
         def.notional(position.qty, position.mark_px)
-            .unwrap_or(if position.qty.is_sign_negative() {
-                Decimal::MIN
-            } else {
-                Decimal::MAX
-            })
     } else if def.class.is_future() {
-        position_unrealized(def, position.qty, position.avg_px, position.mark_px)
+        position_unrealized_checked(def, position.qty, position.avg_px, position.mark_px)
     } else {
-        Decimal::ZERO
+        Some(Decimal::ZERO)
     }
 }
 
@@ -1219,12 +1196,17 @@ impl Engine {
         let priced = |symbol: &Symbol| -> Option<Decimal> {
             overridden(symbol).or_else(|| self.last_marks.get(symbol).copied())
         };
-        let mut total = self
-            .account
-            .balances
-            .get(currency)
-            .copied()
-            .unwrap_or(Decimal::ZERO);
+        // Every term is summed exactly and the total converted once, since
+        // both walks below are over a `HashMap`; see `ExactSum`. A term that
+        // cannot be computed (no price, overflowing arithmetic) still answers
+        // `None`, as does a total outside the `Decimal` range.
+        let mut total = ExactSum::from_term(
+            self.account
+                .balances
+                .get(currency)
+                .copied()
+                .unwrap_or(Decimal::ZERO),
+        );
         for (held_currency, amount) in &self.account.balances {
             if held_currency == currency || amount.is_zero() {
                 continue;
@@ -1239,7 +1221,7 @@ impl Engine {
                 .filter_map(|(symbol, _)| priced(symbol).map(|price| (symbol, price)))
                 .min_by(|(left, _), (right, _)| left.cmp(right))
                 .map(|(_, price)| price)?;
-            total = total.checked_add(amount.checked_mul(price)?)?;
+            total.add(amount.checked_mul(price)?);
         }
         for ((symbol, _), position) in &self.account.positions {
             let Some(def) = self.instruments.get(symbol) else {
@@ -1271,9 +1253,9 @@ impl Engine {
                 } else {
                     position_unrealized_checked(def, position.qty, position.avg_px, mark_px)?
                 };
-            total = total.checked_add(contribution)?;
+            total.add(contribution);
         }
-        Some(total)
+        total.to_decimal_checked()
     }
 
     #[must_use]
@@ -1290,12 +1272,7 @@ impl Engine {
         let mut sum = ExactSum::default();
         for ((position_symbol, _), position) in &self.account.positions {
             if position_symbol.as_ref() == symbol {
-                sum.add(position_unrealized(
-                    def,
-                    position.qty,
-                    position.avg_px,
-                    position.mark_px,
-                ));
+                sum.add(self.unrealized_term(def, position_symbol, position, position.mark_px));
             }
         }
         sum.to_decimal_saturating()
@@ -1494,7 +1471,9 @@ impl Engine {
     /// for.
     #[must_use]
     pub(crate) fn margin_requirement(&self) -> Vec<mogwai_protocol::PostedMargin> {
-        let mut rows: HashMap<&Symbol, (Decimal, Decimal)> = HashMap::new();
+        // Maintenance is a `HashMap` walk, so it accumulates exactly and
+        // converts once per symbol; initial walks the ordered book.
+        let mut rows: HashMap<&Symbol, (Decimal, ExactSum)> = HashMap::new();
         for ((symbol, _), position) in &self.account.positions {
             let Some(policy) = self.margin.get(symbol) else {
                 continue;
@@ -1509,10 +1488,10 @@ impl Engine {
             else {
                 continue;
             };
-            let row = rows.entry(symbol).or_default();
-            row.1 = row
+            rows.entry(symbol)
+                .or_default()
                 .1
-                .saturating_add(policy.maintenance(def, position.qty, position.mark_px));
+                .add(self.maintenance_term(policy, def, symbol, position));
         }
         for order in &self.open {
             let symbol = &order.submit.symbol;
@@ -1562,6 +1541,11 @@ impl Engine {
             .into_iter()
             .filter_map(|(symbol, (initial, maintenance))| {
                 let def = self.instruments.get(symbol)?;
+                let mut clipped = false;
+                let maintenance = maintenance.to_decimal_clamped(&mut clipped);
+                if clipped {
+                    self.warn_saturated(&SaturationKey::Symbol(Symbol::clone(symbol)));
+                }
                 Some(mogwai_protocol::PostedMargin {
                     symbol: std::sync::Arc::clone(symbol),
                     currency: def.class.settlement_currency().to_owned(),
@@ -1609,8 +1593,16 @@ impl Engine {
                 if other_def.class.settlement_currency() != currency {
                     continue;
                 }
-                headroom.add(row_collateral(other_def, position));
-                if let Some(other_policy) = self.margin.get(other) {
+                headroom.add(self.collateral_term(other_def, other, position));
+                // Marked classes only, the gate `held_balances` and
+                // `margin_requirement` apply: a margin policy on a spot
+                // symbol, which the public `set_margin_policy` admits, moves
+                // no number on any side of the ledger.
+                if let Some(other_policy) = self
+                    .margin
+                    .get(other)
+                    .filter(|_| other_def.class.is_marked())
+                {
                     // Through the policy, which is what honours `basis`. A
                     // notional policy states its maintenance as a fraction,
                     // so multiplying it by a contract count read a 40
@@ -1618,11 +1610,7 @@ impl Engine {
                     // a leveraged account that could never breach. The
                     // per-contract case is unchanged, since that is exactly
                     // what `maintenance` computes for it.
-                    headroom.sub(other_policy.maintenance(
-                        other_def,
-                        position.qty,
-                        position.mark_px,
-                    ));
+                    headroom.sub(self.maintenance_term(other_policy, other_def, other, position));
                 }
             }
             let breached = headroom.is_negative();
@@ -1656,7 +1644,7 @@ impl Engine {
         let mut originated = 0;
         for (symbol, position_id, qty, mark) in closes {
             let order = SubmitOrder {
-                client_order_id: self.next_liquidation_id(LIQUIDATION_ID_PREFIX, &symbol),
+                client_order_id: self.next_liquidation_id(LIQUIDATION_ID_PREFIX),
                 symbol,
                 position_id,
                 side: if qty > Decimal::ZERO {
@@ -1726,7 +1714,7 @@ impl Engine {
         let mut originated = 0;
         for (symbol, position_id, qty, mark) in positions {
             let order = SubmitOrder {
-                client_order_id: self.next_liquidation_id(RISK_FLATTEN_ID_PREFIX, &symbol),
+                client_order_id: self.next_liquidation_id(RISK_FLATTEN_ID_PREFIX),
                 symbol,
                 position_id,
                 side: if qty > Decimal::ZERO {
@@ -1958,7 +1946,7 @@ impl Engine {
         ts: u64,
     ) -> Vec<VenueMessage> {
         let order = SubmitOrder {
-            client_order_id: self.next_liquidation_id(LIQUIDATION_ID_PREFIX, symbol),
+            client_order_id: self.next_liquidation_id(LIQUIDATION_ID_PREFIX),
             symbol: Symbol::clone(symbol),
             position_id,
             side: if qty > Decimal::ZERO {
@@ -2049,7 +2037,7 @@ impl Engine {
             } = &def.class
             {
                 let currency = def.class.settlement_currency().to_owned();
-                let mut owed = Decimal::ZERO;
+                let mut owed = ExactSum::default();
                 for position in self
                     .account
                     .positions
@@ -2075,12 +2063,11 @@ impl Engine {
                         *swap_short
                     };
                     if let Some(payment) = notional.checked_mul(rate) {
-                        owed = owed.saturating_add(payment);
+                        owed.add(payment);
                     }
                 }
                 if !owed.is_zero() {
-                    let total = self.account.balances.entry(currency).or_default();
-                    *total = total.saturating_add(owed);
+                    self.post_cash(currency, owed);
                     paid = true;
                 }
                 continue;
@@ -2090,7 +2077,7 @@ impl Engine {
             };
             let currency = def.class.settlement_currency().to_owned();
             let def = def.clone();
-            let mut owed = Decimal::ZERO;
+            let mut owed = ExactSum::default();
             for position in self
                 .account
                 .positions
@@ -2113,13 +2100,12 @@ impl Engine {
                 let Some(payment) = notional.checked_mul(rate) else {
                     continue;
                 };
-                owed = owed.saturating_sub(payment);
+                owed.sub(payment);
             }
             if owed.is_zero() {
                 continue;
             }
-            let total = self.account.balances.entry(currency).or_default();
-            *total = total.saturating_add(owed);
+            self.post_cash(currency, owed);
             paid = true;
         }
         let mut events = Vec::new();
@@ -2132,6 +2118,27 @@ impl Engine {
             events,
             originated_orders: 0,
         }
+    }
+
+    /// Add an exact sum of payments to one currency's cash balance, converting
+    /// once with the balance inside the same sum, so the payments' `HashMap`
+    /// order cannot move the result and a cancellation against the balance
+    /// is not lost to a clipped subtotal. A clipped balance is warned about.
+    fn post_cash(&mut self, currency: String, payments: ExactSum) {
+        let mut cash = payments;
+        cash.add(
+            self.account
+                .balances
+                .get(&currency)
+                .copied()
+                .unwrap_or(Decimal::ZERO),
+        );
+        let mut clipped = false;
+        let booked = cash.to_decimal_clamped(&mut clipped);
+        if clipped {
+            self.warn_saturated(&SaturationKey::Currency(currency.clone()));
+        }
+        self.account.balances.insert(currency, booked);
     }
 
     /// Realize every futures position in `marks` at the settlement price given.
@@ -2208,6 +2215,39 @@ impl Engine {
                 self.warn_unpriceable_settlement(symbol);
                 continue;
             }
+            // Through the instrument's own arithmetic, exactly as the
+            // unrealized readers and `apply_fill` do: settlement realizes
+            // the position at `settle_px`, so booking it linearly while the
+            // mark-to-market it replaces was inverse would move the
+            // account's value at the instant of settlement.
+            //
+            // The cash balance and every row's credit go into one exact sum
+            // converted once, since the rows sit in a `HashMap` and a
+            // per-row saturating add to cash depends on the launch's order.
+            let currency = def.class.settlement_currency().to_owned();
+            let mut cash = ExactSum::from_term(
+                self.account
+                    .balances
+                    .get(&currency)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO),
+            );
+            let mut rows = 0_usize;
+            for ((position_symbol, _), position) in &self.account.positions {
+                if position_symbol == symbol {
+                    cash.add(self.unrealized_term(def, symbol, position, *settle_px));
+                    rows += 1;
+                }
+            }
+            if rows == 0 {
+                continue;
+            }
+            let mut clipped = false;
+            let booked = cash.to_decimal_clamped(&mut clipped);
+            if clipped {
+                self.warn_saturated(&SaturationKey::Currency(currency.clone()));
+            }
+            self.account.balances.insert(currency, booked);
             for position in
                 self.account
                     .positions
@@ -2216,22 +2256,10 @@ impl Engine {
                         (position_symbol == symbol).then_some(position)
                     })
             {
-                // Through the instrument's own arithmetic, exactly as the
-                // unrealized readers and `apply_fill` do: settlement realizes
-                // the position at `settle_px`, so booking it linearly while the
-                // mark-to-market it replaces was inverse would move the
-                // account's value at the instant of settlement.
-                let pnl = position_unrealized(def, position.qty, position.avg_px, *settle_px);
-                let total = self
-                    .account
-                    .balances
-                    .entry(def.class.settlement_currency().to_owned())
-                    .or_default();
-                *total = total.saturating_add(pnl);
                 position.avg_px = *settle_px;
                 position.mark_px = *settle_px;
-                settled = true;
             }
+            settled = true;
         }
         let mut events = Vec::new();
         let originated_orders = self.apply_margin_breaches(marks, ts, &mut events);
@@ -2427,9 +2455,9 @@ impl Engine {
         )
     }
 
-    pub(crate) fn next_position_id(&mut self, symbol: &str) -> String {
+    pub(crate) fn next_position_id(&mut self) -> String {
         format!(
-            "{symbol}-{}",
+            "{VENUE_POSITION_ID_PREFIX}{}",
             Self::mint(self.id_namespace.as_deref(), &mut self.position_seq)
         )
     }
@@ -2462,9 +2490,11 @@ impl Engine {
         rows
     }
 
-    fn next_liquidation_id(&mut self, prefix: &str, symbol: &str) -> String {
+    /// `<prefix><n>-<namespace>`, the symbol left out for the reason
+    /// `VENUE_POSITION_ID_PREFIX` gives: it pushed the id past the echo cap.
+    fn next_liquidation_id(&mut self, prefix: &str) -> String {
         format!(
-            "{prefix}{symbol}-{}",
+            "{prefix}{}",
             Self::mint(self.id_namespace.as_deref(), &mut self.liquidation_seq)
         )
     }
@@ -2861,7 +2891,7 @@ impl Engine {
         // Additive legs accumulate into `total`; each exclusive group keeps only
         // its largest leg in `exclusive`, keyed by `order_list_id`.
         fn count<'a>(
-            total: &mut Decimal,
+            total: &mut ExactSum,
             exclusive: &mut HashMap<&'a str, Decimal>,
             qty: Decimal,
             link: Option<&'a mogwai_protocol::OrderLink>,
@@ -2880,10 +2910,13 @@ impl Engine {
                         *slot = qty;
                     }
                 }
-                None => *total = total.saturating_add(qty),
+                None => total.add(qty),
             }
         }
-        let mut total = Decimal::ZERO;
+        // The additive legs and the exclusive groups' maxima share one exact
+        // accumulator, converted once: the groups sit in a `HashMap`, and the
+        // additive legs alone can exceed the mantissa on a fine size grid.
+        let mut total = ExactSum::default();
         let mut exclusive: HashMap<&str, Decimal> = HashMap::new();
         for order in &self.open.orders {
             if order.submit.symbol.as_ref() != symbol
@@ -2938,9 +2971,15 @@ impl Engine {
                 member.link.as_deref(),
             );
         }
-        exclusive
-            .values()
-            .fold(total, |sum, qty| sum.saturating_add(*qty))
+        for qty in exclusive.values() {
+            total.add(*qty);
+        }
+        let mut clipped = false;
+        let worst = total.to_decimal_clamped(&mut clipped);
+        if clipped {
+            self.warn_saturated(&SaturationKey::Symbol(Symbol::from(symbol)));
+        }
+        worst
     }
 
     /// How large a position in `symbol` this account can carry if `pending`
@@ -2979,32 +3018,43 @@ impl Engine {
             self.worst_case_leaves(symbol, Side::Buy, pending),
             self.worst_case_leaves(symbol, Side::Sell, pending),
         );
-        match self.oms_type {
+        // Each extreme is one exact sum converted once, and a clipped one is
+        // warned about rather than panicking the way `Decimal`'s operators
+        // do. What this does not settle is a cap comparison against an
+        // extreme that rounded inside the range; that is the caller's
+        // comparison against a converted value.
+        let mut clipped = false;
+        let projected = match self.oms_type {
             mogwai_protocol::OmsType::Netting => {
-                let net: Decimal = self
-                    .account
-                    .positions
-                    .iter()
-                    .filter(|((position_symbol, _), _)| position_symbol.as_ref() == symbol)
-                    .map(|(_, position)| position.qty)
-                    .sum();
-                (net + buys).abs().max((net - sells).abs())
+                let net = self.net_position(symbol);
+                let mut up = ExactSum::from_term(net);
+                up.add(buys);
+                let mut down = ExactSum::from_term(net);
+                down.sub(sells);
+                up.to_decimal_clamped(&mut clipped)
+                    .abs()
+                    .max(down.to_decimal_clamped(&mut clipped).abs())
             }
             mogwai_protocol::OmsType::Hedging => {
-                let (mut long, mut short) = (Decimal::ZERO, Decimal::ZERO);
+                let (mut long, mut short) = (ExactSum::from_term(buys), ExactSum::from_term(sells));
                 for ((position_symbol, _), position) in &self.account.positions {
                     if position_symbol.as_ref() != symbol {
                         continue;
                     }
                     if position.qty > Decimal::ZERO {
-                        long += position.qty;
+                        long.add(position.qty);
                     } else {
-                        short += -position.qty;
+                        short.sub(position.qty);
                     }
                 }
-                (long + buys).max(short + sells)
+                long.to_decimal_clamped(&mut clipped)
+                    .max(short.to_decimal_clamped(&mut clipped))
             }
+        };
+        if clipped {
+            self.warn_saturated(&SaturationKey::Symbol(Symbol::from(symbol)));
         }
+        projected
     }
 
     /// Whether this order is marketable against `reading` on its first engine
@@ -3070,7 +3120,7 @@ impl Engine {
                     .get(symbol)
                     .filter(|def| def.class.is_future())
                     .map_or(Decimal::ZERO, |def| {
-                        position_unrealized(def, state.qty, state.avg_px, state.mark_px)
+                        self.unrealized_term(def, symbol, state, state.mark_px)
                     }),
             })
             .collect()
@@ -5264,7 +5314,7 @@ mod tests {
         assert!(
             fill.position_id
                 .as_deref()
-                .is_some_and(|id| id.starts_with("MNQ-"))
+                .is_some_and(|id| id.starts_with(VENUE_POSITION_ID_PREFIX))
         );
         assert_eq!(engine.positions()[0].position_id, fill.position_id);
     }
@@ -8657,7 +8707,7 @@ mod tests {
     fn risk_flatten_mints_ids_in_symbol_and_position_order() {
         let mut e = engine_iterating_non_lexically(|_| {}, positions_iterate_non_lexically);
         let out = e.liquidate_all(5);
-        assert_eq!(submitted_ids(&out.events), ["RISK-ALPHA-1", "RISK-ZED-2"]);
+        assert_eq!(submitted_ids(&out.events), ["RISK-1", "RISK-2"]);
     }
 
     #[test]
@@ -8731,8 +8781,8 @@ mod tests {
     }
 
     /// Ten hedged legs on one symbol close in the order they opened, not in
-    /// the order their id strings sort. A string sort put `MNQ-10` second,
-    /// between `MNQ-1` and `MNQ-2`; the snapshot carried the same rule, so
+    /// the order their id strings sort. A string sort put `VP-10` second,
+    /// between `VP-1` and `VP-2`; the snapshot carried the same rule, so
     /// both are pinned here.
     #[test]
     fn hedged_legs_close_in_the_order_they_opened() {
@@ -8740,7 +8790,7 @@ mod tests {
         for leg in 1..=10 {
             fill_future(&mut e, &format!("L{leg}"), Side::Buy, 1, 21_000);
         }
-        let opened: Vec<String> = (1..=10).map(|leg| format!("MNQ-{leg}")).collect();
+        let opened: Vec<String> = (1..=10).map(|leg| format!("VP-{leg}")).collect();
         let snapshot: Vec<String> = e
             .positions()
             .into_iter()
@@ -8764,7 +8814,7 @@ mod tests {
     fn off_river_retirement_mints_ids_in_symbol_and_position_order() {
         let mut e = engine_iterating_non_lexically(|_| {}, positions_iterate_non_lexically);
         let out = e.retire_off_river("KEEP", 5);
-        assert_eq!(submitted_ids(&out), ["LQ-ALPHA-1", "LQ-ZED-2"]);
+        assert_eq!(submitted_ids(&out), ["LQ-1", "LQ-2"]);
     }
 
     #[test]
@@ -8799,7 +8849,7 @@ mod tests {
         ];
         let mut events = Vec::new();
         e.apply_margin_breaches(&marks, 5, &mut events);
-        assert_eq!(submitted_ids(&events), ["LQ-ALPHA-1", "LQ-ZED-2"]);
+        assert_eq!(submitted_ids(&events), ["LQ-1", "LQ-2"]);
     }
 
     // --- Order lists: OCO, OTO and OUO ---------------------------------------
@@ -12829,7 +12879,7 @@ mod tests {
             .expect("hedging submit fills");
         assert_eq!(fill.venue_order_id, "V-1");
         assert_eq!(fill.trade_id, "T-1");
-        assert_eq!(fill.position_id.as_deref(), Some("BTCUSDT-1"));
+        assert_eq!(fill.position_id.as_deref(), Some("VP-1"));
     }
 
     /// An exhausted sequence must not saturate into minting its last id a
@@ -12859,7 +12909,7 @@ mod tests {
             .expect("hedging submit fills");
         assert_eq!(fill.venue_order_id, "V-1-abc0");
         assert_eq!(fill.trade_id, "T-1-abc0");
-        assert_eq!(fill.position_id.as_deref(), Some("BTCUSDT-1-abc0"));
+        assert_eq!(fill.position_id.as_deref(), Some("VP-1-abc0"));
         assert_eq!(venue_order_sequence("V-17-abc0"), 17);
         assert_eq!(venue_order_sequence("V-17"), 17);
     }
@@ -13011,7 +13061,7 @@ mod tests {
         };
 
         let mut squatter = order("squat", 1);
-        squatter.position_id = Some("BTCUSDT-2-abc0".into());
+        squatter.position_id = Some("VP-2-abc0".into());
         let out = e.process_stamped(Command::SubmitOrder(squatter), 1);
         assert_eq!(
             reject_reason(&out),
@@ -13019,18 +13069,19 @@ mod tests {
         );
 
         let minted = fill_of(&e.process_stamped(Command::SubmitOrder(order("anon-1", 1)), 2));
-        assert_eq!(minted.as_deref(), Some("BTCUSDT-1-abc0"));
+        assert_eq!(minted.as_deref(), Some("VP-1-abc0"));
         let mut echo = order("echo", 1);
         echo.position_id = minted;
         let echoed = fill_of(&e.process_stamped(Command::SubmitOrder(echo), 3));
-        assert_eq!(echoed.as_deref(), Some("BTCUSDT-1-abc0"));
+        assert_eq!(echoed.as_deref(), Some("VP-1-abc0"));
 
         for (n, id) in [
-            "BTCUSDT-02-abc0",
-            "BTCUSDT-2-zzz9",
-            "BTCUSDT-2",
-            "ETHUSDT-2-abc0",
-            "BTCUSDT-99999999999999999999-abc0",
+            "VP-02-abc0",
+            "VP-2-zzz9",
+            "VP-2",
+            "BTCUSDT-2-abc0",
+            "P-2-abc0",
+            "VP-99999999999999999999-abc0",
             "mine",
         ]
         .into_iter()
@@ -13043,7 +13094,59 @@ mod tests {
         }
 
         let anon = fill_of(&e.process_stamped(Command::SubmitOrder(order("anon-2", 1)), 5));
-        assert_eq!(anon.as_deref(), Some("BTCUSDT-2-abc0"));
+        assert_eq!(anon.as_deref(), Some("VP-2-abc0"));
+    }
+
+    /// The widest id the ledger can mint - the last sequence, the longest
+    /// namespace, on the longest symbol the wire admits - round-trips: refused
+    /// before it is minted on a symbol other than the one it will be minted
+    /// for, then minted, then echoed on a reduce-only order that both the
+    /// wire's ingress check and the engine admit. The symbol-led form reached
+    /// 67 bytes here and failed the ingress check.
+    #[test]
+    fn the_widest_minted_position_id_round_trips_through_submit() {
+        let wide: Symbol = "W".repeat(mogwai_protocol::MAX_SYMBOL_LEN).into();
+        let namespace = "Z".repeat(mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN);
+        let mut instruments = default_instruments();
+        let mut def = instruments[0].clone();
+        def.symbol = Symbol::clone(&wide);
+        instruments.push(def);
+        let mut e = Engine::build(EngineConfig {
+            oms_type: mogwai_protocol::OmsType::Hedging,
+            id_namespace: Some(namespace.clone()),
+            ..EngineConfig::unbound(instruments)
+        });
+        e.position_seq = u64::MAX - 1;
+        let widest = format!("VP-{}-{namespace}", u64::MAX);
+        let fill_of = |events: &[VenueMessage]| {
+            events.iter().find_map(|event| match event {
+                VenueMessage::OrderFilled(fill) => fill.position_id.clone(),
+                _ => None,
+            })
+        };
+
+        let mut squatter = order("squat", 1);
+        squatter.position_id = Some(widest.clone());
+        let out = e.process_stamped(Command::SubmitOrder(squatter), 1);
+        assert_eq!(
+            reject_reason(&out),
+            "position_id is in the venue-minted form for a sequence not yet minted"
+        );
+
+        let anon = order_with("anon", Side::Buy, &wide, 1, Some(Decimal::from(100)));
+        let minted = fill_of(&e.process_stamped(Command::SubmitOrder(anon), 2));
+
+        let mut close = order_with("close", Side::Sell, &wide, 1, Some(Decimal::from(100)));
+        close.reduce_only = true;
+        close.position_id = minted.clone();
+        assert_eq!(
+            mogwai_protocol::validate_submit_order(&close, mogwai_protocol::SubmitPhase::PostStamp),
+            Ok(()),
+            "the minted id fits the ingress cap"
+        );
+        assert_eq!(minted.as_deref(), Some(widest.as_str()));
+        let closed = fill_of(&e.process_stamped(Command::SubmitOrder(close), 3));
+        assert_eq!(closed.as_deref(), Some(widest.as_str()));
     }
 
     /// The breach test's sum must not depend on the order the rows are
@@ -13094,6 +13197,63 @@ mod tests {
         assert_eq!(
             edge.to_decimal_saturating(),
             Decimal::MIN + Decimal::new(1, 1)
+        );
+    }
+
+    /// A hedged symbol's net is one exact sum, whatever order the rows'
+    /// `HashMap` yields them in. A saturating fold of `MAX, 1, -MAX` answers
+    /// zero in four of the six orders and one in the other two; every engine
+    /// here draws its own hash keys, so across the rebuilds the losing orders
+    /// are all but certain to be visited, and the exact sum answers one in
+    /// every one of them.
+    #[test]
+    fn a_hedged_net_does_not_depend_on_row_order() {
+        for _ in 0..64 {
+            let mut e = hedged_futures_engine(1_000_000, MarginBreachAction::Refuse);
+            for (opened, (id, qty)) in [
+                ("a", Decimal::MAX),
+                ("b", Decimal::ONE),
+                ("c", Decimal::MIN),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                e.account.positions.insert(
+                    (Symbol::from("MNQ"), Some(id.to_owned())),
+                    crate::account::PositionState {
+                        qty,
+                        avg_px: Decimal::from(100),
+                        mark_px: Decimal::from(100),
+                        opened: opened as u64 + 1,
+                    },
+                );
+            }
+            assert_eq!(e.net_position("MNQ"), Decimal::ONE);
+        }
+    }
+
+    /// A breach-test row whose unrealized overflows `Decimal` is clamped
+    /// toward the gain's sign, and the clamp is warned about under the
+    /// symbol, as every other clamped ledger figure is. It used to be silent.
+    #[test]
+    fn an_overflowing_breach_term_is_warned_about() {
+        let mut e = hedged_futures_engine(1_000_000, MarginBreachAction::Refuse);
+        e.account.positions.insert(
+            (Symbol::from("MNQ"), Some("huge".to_owned())),
+            crate::account::PositionState {
+                qty: Decimal::from(10),
+                avg_px: Decimal::MAX / Decimal::from(2),
+                mark_px: Decimal::MAX / Decimal::from(2),
+                opened: 1,
+            },
+        );
+        e.mark(&[(Symbol::from("MNQ"), Decimal::ONE)], 1);
+        assert!(
+            e.warned
+                .saturated
+                .borrow()
+                .contains(&crate::account::SaturationKey::Symbol("MNQ".into())),
+            "the clamped unrealized term is loud"
         );
     }
 

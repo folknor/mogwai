@@ -14,6 +14,7 @@ use mogwai_protocol::{AccountState, Balance, OrderFilled, Side, SubmitOrder, Sym
 use rust_decimal::Decimal;
 
 use crate::Engine;
+use crate::exact_sum::ExactSum;
 
 /// What one resting order holds, and in which of the instrument's two
 /// currencies. Margin-equity sells are the exception: their shared cover is
@@ -89,8 +90,8 @@ pub(crate) struct PositionState {
     ///
     /// This is the close-order key, second after the symbol, for every path
     /// that walks the book (`Engine::positions_in_close_order`). The position
-    /// id string cannot serve: an unpadded sequence sorts `SYM-10-` before
-    /// `SYM-9-`, and a caller-supplied id can compare against the ledger's
+    /// id string cannot serve: an unpadded sequence sorts `VP-10-` before
+    /// `VP-9-`, and a caller-supplied id can compare against the ledger's
     /// random namespace, so its order against a minted leg would change
     /// between launches. The ordinal is unique per ledger, so the order is
     /// total and never falls back to `HashMap` iteration.
@@ -311,7 +312,7 @@ impl Engine {
     /// have admitted, which is the direction a venue may err in; locking too
     /// little admits a short the account cannot carry, which it may not.
     fn margin_equity_sell_holds(&self, excluded: Option<&str>) -> Vec<(String, Decimal, bool)> {
-        let mut by_symbol: HashMap<&str, (Decimal, HashMap<&str, Decimal>, Decimal)> =
+        let mut by_symbol: HashMap<&str, (ExactSum, HashMap<&str, Decimal>, Decimal)> =
             HashMap::new();
         for order in self.open.iter().filter(|order| {
             excluded != Some(order.submit.client_order_id.as_str())
@@ -345,51 +346,77 @@ impl Engine {
                         .or_insert(Decimal::ZERO);
                     *slot = (*slot).max(order.leaves_qty);
                 }
-                None => entry.0 = entry.0.saturating_add(order.leaves_qty),
+                None => entry.0.add(order.leaves_qty),
             }
         }
 
-        let mut totals: HashMap<String, (Decimal, bool)> = HashMap::new();
-        for (symbol, (additive, exclusive, max_price)) in by_symbol {
+        // Both folds below are exact and convert once - the additive legs and
+        // the exclusive groups' maxima of one symbol, then the per-symbol
+        // requirements of one currency - because both walk a `HashMap`, and a
+        // `Decimal` fold over one rounds and saturates in its launch's order.
+        let mut totals: HashMap<String, ExactSum> = HashMap::new();
+        for (symbol, (mut worst, exclusive, max_price)) in by_symbol {
             let instrument = &self.instruments[symbol];
             let policy = &self.margin[symbol];
-            let worst = exclusive
-                .values()
-                .fold(additive, |sum, qty| sum.saturating_add(*qty));
+            for qty in exclusive.values() {
+                worst.add(*qty);
+            }
+            let mut clipped = false;
+            let worst = worst.to_decimal_clamped(&mut clipped);
+            if clipped {
+                self.warn_saturated(&SaturationKey::Symbol(Symbol::from(symbol)));
+            }
             let uncovered =
                 (worst - self.net_position(symbol).max(Decimal::ZERO)).max(Decimal::ZERO);
             if uncovered.is_zero() {
                 continue;
             }
-            let total = totals
+            totals
                 .entry(instrument.class.settlement_currency().to_owned())
-                .or_default();
-            total.0 = add_clamped(
-                total.0,
-                policy.initial(instrument, uncovered, max_price),
-                &mut total.1,
-            );
+                .or_default()
+                .add(policy.initial(instrument, uncovered, max_price));
         }
-        totals
+        let mut totals: Vec<_> = totals
             .into_iter()
-            .map(|(currency, (amount, clipped))| (currency, amount, clipped))
-            .collect()
+            .map(|(currency, sum)| {
+                let mut clipped = false;
+                let amount = sum.to_decimal_clamped(&mut clipped);
+                (currency, amount, clipped)
+            })
+            .collect();
+        totals.sort_by(|left, right| left.0.cmp(&right.0));
+        totals
     }
 
-    pub(crate) fn margin_equity_sell_hold_for(&self, client_order_id: &str) -> Decimal {
-        let current = self
-            .margin_equity_sell_holds(None)
-            .into_iter()
-            .fold(Decimal::ZERO, |sum, (_, amount, _)| {
-                sum.saturating_add(amount)
-            });
-        let excluded = self
-            .margin_equity_sell_holds(Some(client_order_id))
-            .into_iter()
-            .fold(Decimal::ZERO, |sum, (_, amount, _)| {
-                sum.saturating_add(amount)
-            });
-        current.saturating_sub(excluded)
+    /// The part of the margin-equity sell aggregate that `client_order_id`
+    /// alone accounts for, in `currency` - the settlement currency the caller
+    /// releases it in. Only that currency's subtotal is differenced: summing
+    /// the aggregates across currencies would add amounts in different units.
+    /// A clipped subtotal on either side makes the difference meaningless, so
+    /// it is warned about here, where the excluded subtotal - which no
+    /// snapshot ever publishes - is the only place it is seen.
+    pub(crate) fn margin_equity_sell_hold_for(
+        &self,
+        client_order_id: &str,
+        currency: &str,
+    ) -> Decimal {
+        let in_currency = |holds: Vec<(String, Decimal, bool)>| {
+            holds
+                .into_iter()
+                .find(|(held, _, _)| held == currency)
+                .map_or((Decimal::ZERO, false), |(_, amount, clipped)| {
+                    (amount, clipped)
+                })
+        };
+        let (current, current_clipped) = in_currency(self.margin_equity_sell_holds(None));
+        let (excluded, excluded_clipped) =
+            in_currency(self.margin_equity_sell_holds(Some(client_order_id)));
+        let mut clipped = current_clipped || excluded_clipped;
+        let release = sub_clamped(current, excluded, &mut clipped);
+        if clipped {
+            self.warn_saturated(&SaturationKey::Currency(currency.to_owned()));
+        }
+        release
     }
 
     pub(crate) fn margin_equity_sell_hold_with_pending(
@@ -758,29 +785,45 @@ impl Engine {
     /// The account's net quantity in one symbol, across every position key. The
     /// number a short-sale check is against: under hedging two legs of opposite
     /// sign are one net exposure to the borrow desk.
+    ///
+    /// Summed exactly, since a hedging ledger's rows sit in a `HashMap`; see
+    /// `ExactSum`. A clipped net is warned about under the symbol.
     pub(crate) fn net_position(&self, symbol: &str) -> Decimal {
-        self.account
+        let mut clipped = false;
+        let net = self
+            .account
             .positions
             .iter()
             .filter(|((position_symbol, _), _)| position_symbol.as_ref() == symbol)
-            .fold(Decimal::ZERO, |sum, (_, state)| {
-                sum.saturating_add(state.qty)
-            })
+            .map(|(_, state)| state.qty)
+            .collect::<ExactSum>()
+            .to_decimal_clamped(&mut clipped);
+        if clipped {
+            self.warn_saturated(&SaturationKey::Symbol(Symbol::from(symbol)));
+        }
+        net
     }
 
     /// The spendable amount of one currency: the booked total minus every
     /// resting order's hold. This is what the funds checks in
     /// `validate_submit` and `on_modify` compare an order's requirement
     /// against, and it matches the `free` the snapshot reports for the same
-    /// currency (both derive from `held_balances` with clamped arithmetic).
+    /// currency wherever neither saturates.
+    ///
+    /// One exact expression - the total less the cached order holds, the
+    /// unsettled credits and every row's maintenance - converted once, because
+    /// the maintenance terms come from a `HashMap` walk and a `Decimal` fold
+    /// over it rounds and saturates in the launch's order. A cached hold that
+    /// already clipped, or a final value outside the range, is warned about.
     pub(crate) fn free_balance(&self, currency: &str) -> Decimal {
         let total = *self
             .account
             .balances
             .get(currency)
             .unwrap_or(&Decimal::ZERO);
-        let mut clipped = false;
-        let mut held = *self.order_holds.get(currency).unwrap_or(&Decimal::ZERO);
+        let mut clipped = self.order_holds_clipped.contains(currency);
+        let mut free = ExactSum::from_term(total);
+        free.sub(*self.order_holds.get(currency).unwrap_or(&Decimal::ZERO));
         // Unsettled sale proceeds are held, not absent: the account owns them
         // and cannot spend them until their instant.
         for credit in self
@@ -789,7 +832,7 @@ impl Engine {
             .iter()
             .filter(|credit| credit.currency == currency)
         {
-            held = add_clamped(held, credit.amount, &mut clipped);
+            free.sub(credit.amount);
         }
         for ((symbol, _), position) in &self.account.positions {
             let Some(policy) = self.margin.get(symbol) else {
@@ -811,11 +854,10 @@ impl Engine {
                 // requirement move with the price the way a leveraged account's
                 // actually does. A per-contract policy ignores the price, so
                 // this is the same number it always was for futures.
-                let maintenance = policy.maintenance(instrument, position.qty, position.mark_px);
-                held = add_clamped(held, maintenance, &mut clipped);
+                free.sub(self.maintenance_term(policy, instrument, symbol, position));
             }
         }
-        let free = sub_clamped(total, held, &mut clipped);
+        let free = free.to_decimal_clamped(&mut clipped);
         if clipped {
             self.warn_saturated(&SaturationKey::Currency(currency.to_owned()));
         }
@@ -923,6 +965,8 @@ impl Engine {
         // needless nondeterminism in an otherwise deterministic venue.
         let mut clipped_currencies: Vec<_> = self.order_holds_clipped.iter().cloned().collect();
         clipped_currencies.sort();
+        let mut margin: HashMap<String, ExactSum> = HashMap::new();
+        let mut unsettled: HashMap<String, ExactSum> = HashMap::new();
 
         for ((symbol, _), position) in &self.account.positions {
             let Some(policy) = self.margin.get(symbol) else {
@@ -940,17 +984,46 @@ impl Engine {
                 continue;
             }
             let currency = instrument.class.settlement_currency().to_owned();
-            let maintenance = policy.maintenance(instrument, position.qty, position.mark_px);
-            let parts = held.entry(currency).or_default();
-            parts.margin = parts.margin.saturating_add(maintenance);
+            margin
+                .entry(currency)
+                .or_default()
+                .add(self.maintenance_term(policy, instrument, symbol, position));
         }
 
         // Unsettled sale proceeds, so the `locked` a consumer reads is the same
         // number `free_balance` subtracts. A wire snapshot that disagreed with
         // the venue's own funds check would be the worst of both.
         for credit in &self.account.unsettled {
-            let parts = held.entry(credit.currency.clone()).or_default();
-            parts.unsettled = parts.unsettled.saturating_add(credit.amount);
+            unsettled
+                .entry(credit.currency.clone())
+                .or_default()
+                .add(credit.amount);
+        }
+
+        // Converted once per currency, in currency order, so neither the
+        // `HashMap` walk above nor the warning order depends on the launch.
+        let mut converted: Vec<_> = margin
+            .into_iter()
+            .map(|(currency, sum)| (currency, sum, true))
+            .chain(
+                unsettled
+                    .into_iter()
+                    .map(|(currency, sum)| (currency, sum, false)),
+            )
+            .collect();
+        converted.sort_by(|left, right| (&left.0, left.2).cmp(&(&right.0, right.2)));
+        for (currency, sum, is_margin) in converted {
+            let mut clipped = false;
+            let amount = sum.to_decimal_clamped(&mut clipped);
+            if clipped {
+                clipped_currencies.push(currency.clone());
+            }
+            let parts = held.entry(currency).or_default();
+            if is_margin {
+                parts.margin = amount;
+            } else {
+                parts.unsettled = amount;
+            }
         }
 
         (held, clipped_currencies)
@@ -992,9 +1065,72 @@ impl Engine {
         }
     }
 
+    /// One position row's maintenance requirement, clamped to `Decimal::MAX`
+    /// where the policy's arithmetic overflowed, and warned about once per
+    /// symbol when it did. The one maintenance reader of every position walk -
+    /// `free_balance`, `held_balances`, `margin_requirement` and the breach
+    /// test - so none of them clamps silently.
+    pub(crate) fn maintenance_term(
+        &self,
+        policy: &crate::MarginPolicy,
+        def: &mogwai_protocol::InstrumentDef,
+        symbol: &Symbol,
+        position: &PositionState,
+    ) -> Decimal {
+        policy
+            .maintenance_checked(def, position.qty, position.mark_px)
+            .unwrap_or_else(|| {
+                self.warn_saturated(&SaturationKey::Symbol(Symbol::clone(symbol)));
+                Decimal::MAX
+            })
+    }
+
+    /// `crate::position_unrealized` at `mark_px`, warning once per symbol
+    /// when the checked form overflowed and the answer is the clamp toward the
+    /// gain's sign. Every clamped unrealized reader comes through here: the
+    /// breach test's derivative collateral, `unrealized_pnl`, the wire
+    /// position rows and the settlement credit.
+    pub(crate) fn unrealized_term(
+        &self,
+        def: &mogwai_protocol::InstrumentDef,
+        symbol: &Symbol,
+        position: &PositionState,
+        mark_px: Decimal,
+    ) -> Decimal {
+        if crate::position_unrealized_checked(def, position.qty, position.avg_px, mark_px).is_none()
+        {
+            self.warn_saturated(&SaturationKey::Symbol(Symbol::clone(symbol)));
+        }
+        crate::position_unrealized(def, position.qty, position.avg_px, mark_px)
+    }
+
+    /// What one row contributes to the breach test's collateral (see
+    /// `crate::row_collateral_checked`), clamped toward the row's sign and
+    /// warned about once per symbol where the arithmetic overflowed. The sum
+    /// over the terms stays exact over whatever the terms are; a clamped term
+    /// makes the verdict unreliable, and the warning is what says so.
+    pub(crate) fn collateral_term(
+        &self,
+        def: &mogwai_protocol::InstrumentDef,
+        symbol: &Symbol,
+        position: &PositionState,
+    ) -> Decimal {
+        if def.class.is_future() {
+            return self.unrealized_term(def, symbol, position, position.mark_px);
+        }
+        crate::row_collateral_checked(def, position).unwrap_or_else(|| {
+            self.warn_saturated(&SaturationKey::Symbol(Symbol::clone(symbol)));
+            if position.qty.is_sign_negative() {
+                Decimal::MIN
+            } else {
+                Decimal::MAX
+            }
+        })
+    }
+
     /// Saturation is sticky, so this fires once per namespaced key rather than
     /// flooding the log on every subsequent fill and snapshot.
-    fn warn_saturated(&self, key: &SaturationKey) {
+    pub(crate) fn warn_saturated(&self, key: &SaturationKey) {
         if self.warned.saturated.borrow_mut().insert(key.clone()) {
             let (namespace, key) = match key {
                 SaturationKey::Symbol(symbol) => ("symbol", symbol.as_ref()),

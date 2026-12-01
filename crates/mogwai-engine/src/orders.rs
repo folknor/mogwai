@@ -68,22 +68,23 @@ impl Engine {
             None => order
                 .reduce_only
                 .then(|| "hedging reduce-only order requires a position_id".to_string()),
-            Some(id) => self
-                .is_future_minted_position_id(&order.symbol, id)
-                .then(|| {
-                    "position_id is in the venue-minted form for a sequence not yet minted"
-                        .to_string()
-                }),
+            Some(id) => self.is_future_minted_position_id(id).then(|| {
+                "position_id is in the venue-minted form for a sequence not yet minted".to_string()
+            }),
         }
     }
 
-    /// Whether `next_position_id` would, at some later sequence, mint `id`
-    /// for `symbol`. See `hedging_refusal`.
-    fn is_future_minted_position_id(&self, symbol: &str, id: &str) -> bool {
-        let Some(rest) = id
-            .strip_prefix(symbol)
-            .and_then(|rest| rest.strip_prefix('-'))
-        else {
+    /// Whether `next_position_id` would, at some later sequence, mint `id`.
+    /// The minted form carries no symbol and the sequence is ledger-wide, so
+    /// a future id is refused on every symbol. See `hedging_refusal`.
+    ///
+    /// Future ids only: an already-minted id supplied on another symbol is
+    /// admitted, as it always was. That keeps this ledger's `(symbol, id)`
+    /// rows apart, but nautilus keys a position by its id alone, so a host
+    /// echoing a spent id under a second symbol shares one nautilus position
+    /// between two venue rows. That is the consumer's id choice, not a mint.
+    fn is_future_minted_position_id(&self, id: &str) -> bool {
+        let Some(rest) = id.strip_prefix(crate::VENUE_POSITION_ID_PREFIX) else {
             return false;
         };
         let digits = match self.id_namespace.as_deref() {
@@ -500,7 +501,7 @@ impl Engine {
             }];
         }
         if self.oms_type == mogwai_protocol::OmsType::Hedging && order.position_id.is_none() {
-            order.position_id = Some(self.next_position_id(&order.symbol));
+            order.position_id = Some(self.next_position_id());
         }
         // The group's members travel into `validate_link` on this pass too, not just
         // the dry one. A child may name a parent that has not been accepted yet,
@@ -2450,12 +2451,15 @@ impl Engine {
     fn hold_for(&self, order: &SubmitOrder, leaves: Decimal, price: Decimal) -> Decimal {
         if order.side == Side::Sell
             && self.margin.contains_key(&order.symbol)
-            && self
+            && let Some(instrument) = self
                 .instruments
                 .get(&order.symbol)
-                .is_some_and(|instrument| instrument.class.is_equity())
+                .filter(|instrument| instrument.class.is_equity())
         {
-            return self.margin_equity_sell_hold_for(&order.client_order_id);
+            return self.margin_equity_sell_hold_for(
+                &order.client_order_id,
+                instrument.class.settlement_currency(),
+            );
         }
         let mut clipped = false;
         match self.order_hold(order, leaves, price, &mut clipped) {

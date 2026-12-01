@@ -349,9 +349,27 @@ market value at that row's mark), less each row's maintenance, compared with
 zero. Exact rather than a `Decimal` fold because the rows sit in a hash map and
 `Decimal` addition is not associative - it rounds below its 96-bit precision and
 saturates at its range - so a fold could land on either side of the line
-depending on the launch's iteration order. A row's own term may still saturate,
-toward the sign of its gain; the sum over the terms is exact.
-`Engine::unrealized_pnl` sums a symbol's rows the same way.
+depending on the launch's iteration order. A row's own term may still fail
+to compute - an unrealized, market value or maintenance that overflows
+`Decimal` - and is then clamped (a gain or value toward its sign, a
+maintenance to `Decimal::MAX`) and warned about once per symbol. The sum is
+exact over the terms as they stand, so it is still order-free, but a verdict
+over a clamped term is unreliable, and the warning is what says so; the venue
+keeps running on it, by the same rule as every other saturated ledger figure.
+Only marked classes subtract maintenance, the gate the held and posted margin
+figures apply. `Engine::unrealized_pnl` sums a symbol's rows the same way.
+
+Every other ledger sum over a hash map is exact in the same way and converted
+once: the free balance an admission check reads (the cash total less cached
+holds, unsettled credits and each row's maintenance, in one sum), the held
+margin and unsettled parts of a snapshot, a posted margin row's maintenance,
+the margin-equity sell aggregate per symbol and per currency, the worst-case
+leaves and projected size, a symbol's net position, the policy valuation, and
+the cash postings of settlement and funding, which add the balance and every
+row's payment in one sum. That makes each figure independent of iteration
+order. It does not make a chain of figures exact: a value converted, stored
+and later combined again rounds or clips at that step, deterministically and,
+where it clips, loudly.
 
 ## Funding, valuation and the policy currency
 

@@ -642,34 +642,50 @@ classes.
   mutation fenced at the mutation boundary and the terminating batch ordered
   before the terminal frame.
 
-- **A minted hedging position id can exceed the echo cap.** The engine mints
-  `{symbol}-{n}-{namespace}`, up to 32 + 1 + 20 + 1 + 13 = 67 bytes, while
-  `validate_submit_order` caps a supplied `position_id` at
-  `MAX_ECHOED_ID_LEN` (64) and `POSITION_ROW_MAX_BYTES` charges it at that
-  cap. `OrderFilled` and the position rows serialize the full id, so a
-  consumer echoing it back on a reduce-only order is refused at ingress, and
-  the frame-size bound under-counts the row. Reached only with a long symbol
-  and a sequence past roughly 10^17, but the bound is meant to hold by
-  construction. Dropping the symbol from the minted string (the row key
-  already carries it and the sequence is ledger-wide) is one shape; the
-  hedging id fence in `hedging_refusal` would follow the grammar.
+- **No test drives a run ended by a terminating breach through to a stopped
+  listener.** The sweep decision is unit-tested (`Run::complete_if_sole`) and
+  the deadline and signal shutdowns have socket tests in the cli completion
+  suite, but nothing exercises the path that closed the listener-stays-up
+  defect: a breach completing a sole-ledger run with no declared duration,
+  the accept loop stopping, open sockets receiving `RunComplete`, the process
+  exiting zero, and a fault during that drain still exiting nonzero. The fix
+  is held only by reading. Wants a socket test beside the existing completion
+  tests, bite-checked by reverting the shutdown's wake on the completion watch.
 
-- **Saturated terms in the margin breach sum are silent.** The breach sum
-  in `apply_margin_breaches` is exact, but a single row's unrealized or equity
-  notional that overflows `Decimal` is clamped to `MIN`/`MAX` in
-  `position_unrealized` and `row_collateral` with no `warn_saturated` and no
-  clipped flag, unlike the ledger accumulation helpers in `account.rs` whose
-  ruling is that saturation must be loud. Two clamped terms of opposite sign
-  also cancel where the real difference would not.
+- **The position cap compares against a rounded projection.**
+  `Engine::projected_qty` sums exactly and converts once, but the venue's cap
+  check (`http.rs`, strict `>`) compares the converted value. Quantities on a
+  fine size grid can need more than the 96-bit mantissa well inside the range
+  (two legs of 4e20 plus 1e-8 round back to 8e20), so an order one grid step
+  over the cap is admitted with no warning. Closing it means handing the venue
+  an exact comparison (the accumulator or a `compare_to(cap)`), not a
+  `Decimal`. The equity short and borrow checks that subtract `net_position`
+  from worst-case leaves have the same shape.
 
-- **Other ledger sums still fold `Decimal` in hash order.** `free_balance`
-  and `held_balances` in `account.rs`, `margin_requirement` and the
-  position and order quantity sums in `lib.rs`, and the funds checks in
-  `orders.rs` fold `HashMap` iterations with `saturating_add`. `Decimal`
-  addition rounds below its precision and saturates at its range, so the
-  admission check and the reported margin rows can differ by launch at the
-  edges. The breach decision and `unrealized_pnl` sum through `ExactSum`
-  in `lib.rs`; the same accumulator would close these.
+- **The order-hold cache rounds through add and subtract.** `order_holds` is
+  maintained incrementally with `add_clamped` and `saturating_sub`, so a hold
+  whose contribution was rounded away on the way in is subtracted in full on
+  the way out, and the cache drifts from a fresh fold by the rounding. It is
+  deterministic (book order), and the debug reconcile would catch it only at
+  the exact boundary. `free_balance` and the snapshot both start from the
+  cache, so neither is exact while it is not. Storing the per-currency holds
+  as `ExactSum` would close it.
+
+- **Funding and swap silently drop a payment they cannot compute.**
+  `Engine::apply_funding` skips a row whose notional or payment overflows
+  `Decimal`, with no `warn_saturated`, unlike every other ledger clamp. The
+  account is then credited or debited without that row.
+
+- **Saturation is only a process log line.** Every clamped ledger figure,
+  including a margin breach verdict reached over a clamped term, warns once
+  per key through `tracing`, and the run carries on and emits ordinary fills
+  and liquidations. A consumer reading only the run's results cannot tell a
+  run whose ledger saturated from one that did not, so a false liquidation can
+  read as a real margin event. Wants a validity signal on the evidence surface
+  (an account-state flag or a run-completion field). A three-valued breach
+  verdict that holds an indeterminate reading out of liquidation was sparred
+  and refused for this landing: a sound one needs the restriction enforced on
+  resting fills, modifies and settlement, which is a policy design.
 
 - **One residual divergence between the boat implementation and the glossary's
   Boat entry.** The two concrete divergences the cold review raised landed on

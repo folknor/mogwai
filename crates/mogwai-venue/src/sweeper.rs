@@ -1629,7 +1629,7 @@ mod tests {
         // The shape a risk flatten produces: a venue-minted id under the
         // reserved prefix, never seen by any dispatcher.
         let events = vec![VenueMessage::OrderFilled(mogwai_protocol::OrderFilled {
-            client_order_id: "RISK-BTCUSDT-1".into(),
+            client_order_id: "RISK-1".into(),
             venue_order_id: "V-9".into(),
             trade_id: "T-9".into(),
             symbol: mogwai_protocol::Symbol::from("BTCUSDT"),
