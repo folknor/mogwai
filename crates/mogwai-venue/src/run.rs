@@ -180,13 +180,21 @@ impl Account {
     /// while a committed admission holds a continuity handoff - the eviction
     /// window in which the incumbent is gone and its successor has not begun
     /// reading is not an unattended account. See `crate::registry`.
+    ///
+    /// Asked of this ledger, not of the name: a holder of an `Arc<Account>`
+    /// that a reset or a TTL collection has since replaced finds it frozen,
+    /// because no connection was committed onto it, rather than borrowing the
+    /// attendance of the successor that now wears the name.
     pub(crate) fn is_frozen(&self) -> bool {
-        self.registry.is_frozen(self.account_id.as_str())
+        self.registry
+            .is_frozen(self.account_id.as_str(), self.ledger)
     }
 
-    /// Whether this account is riding `key`, derived from its connections.
+    /// Whether this ledger is riding `key`, derived from the connections
+    /// committed onto it. Ledger-scoped for the reason `is_frozen` is.
     pub(crate) fn is_seated_on(&self, key: &crate::boatyard::BoatKey) -> bool {
-        self.registry.is_seated_on(self.account_id.as_str(), key)
+        self.registry
+            .is_seated_on(self.account_id.as_str(), self.ledger, key)
     }
 
     pub(crate) fn act_ms(&self, class: CommandClass) -> u64 {
@@ -884,11 +892,28 @@ impl Run {
     /// stranger claiming the id, which is why nothing here tries to tell them
     /// apart.
     pub(crate) fn account(&self, account_id: &mogwai_protocol::AccountId) -> Arc<Account> {
+        self.account_minting(account_id, false)
+    }
+
+    /// The one mint, reached with `replace` false by `Run::account` and with
+    /// `replace` true by a resetting claim.
+    ///
+    /// A replacement is one transition of the accounts map: the outgoing
+    /// ledger is removed and its successor inserted under a single
+    /// acquisition. Splitting it into a removal and a later mint left an
+    /// instant at which the name held no ledger at all, and anything ordered
+    /// by this lock - the sole-ledger completion check above all - could
+    /// observe a run holding one fewer ledger than it does.
+    fn account_minting(
+        &self,
+        account_id: &mogwai_protocol::AccountId,
+        replace: bool,
+    ) -> Arc<Account> {
         let mut accounts = self
             .accounts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = accounts.get(account_id.as_str()) {
+        if !replace && let Some(existing) = accounts.get(account_id.as_str()) {
             return Arc::clone(existing);
         }
         let namespace = self.ledger_namespace();
@@ -1150,10 +1175,18 @@ impl Run {
         // refusal can no longer arrive after an incumbent has been closed. What
         // remains here is the ledger question.
         let _ = (claimed, callsign);
+        // Only `reset_account_on_reconnect` reaches a replacement; the default
+        // is to keep what the account has. The connection registry is
+        // deliberately left alone: the reset runs inside the admission's
+        // reservation window, before the commit that installs the successor's
+        // ride and handoff, and the successor is minted with a fresh
+        // `Account::ledger`, so a sweep still holding the outgoing one cannot
+        // reach the successor's connections.
         if resetting {
-            self.reopen(account_id);
+            self.account_minting(account_id, true)
+        } else {
+            self.account(account_id)
         }
-        self.account(account_id)
     }
 
     /// Whether claiming this account will discard its ledger.
@@ -1182,16 +1215,13 @@ impl Run {
     /// never mints one, which is what lets the funding check ask about an
     /// account nobody has opened without opening it.
     ///
-    /// This does not make a refused upgrade allocation-free, and saying so
-    /// would be the over-claim this comment used to make. `/ws` calls
-    /// `Run::account` on the non-resetting path, to record the ride before the
-    /// eviction - and the cadence refusal comes after it, so a refused upgrade
-    /// can still leave a fresh ledger behind. That is now the only such site:
-    /// `GET /account` used to mint the same way on an unauthenticated read and
-    /// resolves through this method instead, previewing an unopened ledger with
-    /// `unopened_ledger` when there is nothing to find. Whether a refusal may
-    /// allocate an account remains open; what this method promises is only that
-    /// it, itself, does not mint.
+    /// A refused upgrade mints no ledger: `/ws` claims its account only in the
+    /// admission tail, after every refusal. It does leave the registry entry
+    /// its identity sample created, which the TTL collects - see
+    /// `ConnectionRegistry::collect_unminted`. `GET /account` used to mint on
+    /// an unauthenticated read and resolves through this method instead,
+    /// previewing an unopened ledger with `unopened_ledger` when there is
+    /// nothing to find.
     pub(crate) fn peek_account(
         &self,
         account_id: &mogwai_protocol::AccountId,
@@ -1309,7 +1339,7 @@ impl Run {
             // TTL door. `collect_account` re-derives the guard atomically and
             // says whether the collection happened; a refused one simply waits
             // out its next expiry, if it ever becomes unattended again.
-            if self.collect_account(&account_id) {
+            if self.collect_account(&account_id, ttl) {
                 tracing::info!(
                     account = %account_id,
                     ttl_ms = ttl.as_millis(),
@@ -1323,23 +1353,31 @@ impl Run {
                 );
             }
         }
+        // Then the registry entries no ledger was ever minted into: what an
+        // upgrade refused after its identity sample leaves behind. The map
+        // walked above never held them, so they have no account to be
+        // collected through. Asked under the accounts lock, which every mint
+        // holds, so a placeholder cannot be minted into between the
+        // registry's check and its removal.
+        let accounts = self
+            .accounts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let placeholders = self.registry.collect_unminted(ttl);
+        drop(accounts);
+        if !placeholders.is_empty() {
+            tracing::debug!(
+                count = placeholders.len(),
+                "collected registry entries no ledger was minted into",
+            );
+        }
         collected
     }
 
-    /// Discard an account's ledger so the next connection opens a clean one.
-    /// Only `reset_account_on_reconnect` reaches this; the default is to keep
-    /// what the account has.
-    fn reopen(&self, account_id: &mogwai_protocol::AccountId) {
-        self.discard_account(account_id.as_str());
-    }
-
-    /// Discard one account's ledger.
-    /// The connection registry is deliberately left intact: reconnect reset runs
-    /// inside the admission's reservation window, before the commit that
-    /// installs the successor's ride and handoff, so the connection lifecycle is
-    /// not this path's to touch. Nothing about delivery needs retiring either:
-    /// the successor is minted with a fresh `Account::ledger`, so a sweep still
-    /// holding this one cannot reach the successor's connections.
+    /// Discard one account's ledger without minting a successor, for tests
+    /// that need the name to hold nothing. The venue itself never does this:
+    /// a reset replaces the ledger in one transition, see `account_minting`.
+    #[cfg(test)]
     fn discard_account(&self, account_id: &str) {
         self.accounts
             .lock()
@@ -1358,12 +1396,12 @@ impl Run {
     /// admission reading the ledger through this map cannot interleave between
     /// the registry removal and the ledger removal: it either sees both or
     /// neither.
-    fn collect_account(&self, account_id: &str) -> bool {
+    fn collect_account(&self, account_id: &str, ttl: std::time::Duration) -> bool {
         let mut accounts = self
             .accounts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.registry.collect(account_id) {
+        if !self.registry.collect(account_id, ttl) {
             return false;
         }
         accounts.remove(account_id);
@@ -1714,18 +1752,27 @@ impl Run {
     /// here. That is what lets `process_order_cmd` - which is handed the lanes
     /// and nothing else naming the connection - record who owns an order it just
     /// saw accepted.
+    ///
+    /// `None` means the connection was displaced between its commit and this
+    /// call - a later admission under a different callsign evicted it while
+    /// it held no lanes for the commit to close - so it has no record to read
+    /// through. The caller must close it as evicted without resuming the
+    /// ledger or accepting a command: past this point it would trade a book,
+    /// the discarded one after a reset, that delivers it no swept output.
+    #[must_use]
     pub(crate) fn bind_lanes(
         &self,
         lanes: ExecLanes,
         account_id: &str,
         _callsign: Option<&str>,
-    ) -> u64 {
+    ) -> Option<u64> {
         let id = lanes.id();
         // The reading boundary. This is where the connection stops being a
         // committed admission holding a continuity handoff and starts being an
         // attended reader, so it is also where the handoff is retired.
-        self.registry.begin_reading(account_id, id, lanes);
-        id
+        self.registry
+            .begin_reading(account_id, id, lanes)
+            .then_some(id)
     }
 
     /// Retire one connection. The account and its ledger survive it.
@@ -2002,9 +2049,45 @@ impl Run {
 
     /// Announces the one planned terminal transition.  Receivers get the
     /// simulated instant and elapsed duration before the listener is drained.
-    pub(crate) fn complete(&self, sim_now_ns: u64, elapsed_ns: u64) {
-        self.complete_tx
-            .send_replace(Some((sim_now_ns, elapsed_ns)));
+    ///
+    /// First wins: the deadline and a terminating breach can both reach this,
+    /// and the pair a receiver already read must not be overwritten by the
+    /// second. Answers whether this call was the one that published.
+    pub(crate) fn complete(&self, sim_now_ns: u64, elapsed_ns: u64) -> bool {
+        self.complete_tx.send_if_modified(|published| {
+            if published.is_some() {
+                return false;
+            }
+            *published = Some((sim_now_ns, elapsed_ns));
+            true
+        })
+    }
+
+    /// End the run because `ledger`, which has just terminated, is the only
+    /// ledger it holds - or refuse, and answer `false`.
+    ///
+    /// A terminating breach on a venue serving one account ends the run; on a
+    /// shared exchange it does not. Which of the two this is must be decided
+    /// at the instant of publication, not sampled earlier: a sweep pass that
+    /// counted the accounts at its top and completed later could end a run
+    /// that had opened a second account in between, or act on a ledger a
+    /// reset or a TTL collection had already replaced while the live one was
+    /// healthy. So the check and the publication both happen under the
+    /// accounts lock, which every mint, replacement and collection takes, and
+    /// the terminated ledger must be the one the run holds by identity, not
+    /// by name. A frozen account counts: the run still holds it, and a
+    /// passenger can return to it.
+    pub(crate) fn complete_if_sole(&self, ledger: u64, sim_now_ns: u64, elapsed_ns: u64) -> bool {
+        let accounts = self
+            .accounts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = accounts.values();
+        let sole = match (held.next(), held.next()) {
+            (Some(only), None) => only.ledger == ledger,
+            _ => false,
+        };
+        sole && self.complete(sim_now_ns, elapsed_ns)
     }
 
     pub(crate) fn completion(&self) -> watch::Receiver<Option<(u64, u64)>> {
@@ -2456,7 +2539,8 @@ pub(crate) mod tests {
             .expect("a live reservation commits");
 
         let (lanes, _rx) = ExecLanes::detached_as(committed.connection_id);
-        run.bind_lanes(lanes, account.as_str(), Some("new"));
+        run.bind_lanes(lanes, account.as_str(), Some("new"))
+            .expect("a committed connection binds");
         assert!(
             run.bound_lanes()
                 .iter()
@@ -2639,7 +2723,9 @@ pub(crate) mod tests {
         let (_first_attach, first) = admit(&run, &account, Some("leg"), None);
         let (first_lanes, _first_rx) =
             crate::admission::ExecLanes::detached_as(first.connection_id);
-        let first_id = run.bind_lanes(first_lanes, account.as_str(), None);
+        let first_id = run
+            .bind_lanes(first_lanes, account.as_str(), None)
+            .expect("a committed connection binds");
         assert!(!account_state.is_frozen());
 
         // A second connection on the same account: retiring the first must not
@@ -2648,7 +2734,9 @@ pub(crate) mod tests {
         let (_second_attach, second) = admit(&run, &account, Some("leg"), None);
         let (second_lanes, _second_rx) =
             crate::admission::ExecLanes::detached_as(second.connection_id);
-        let second_id = run.bind_lanes(second_lanes, account.as_str(), None);
+        let second_id = run
+            .bind_lanes(second_lanes, account.as_str(), None)
+            .expect("a committed connection binds");
         run.release_lanes(account.as_str(), first_id);
         assert!(
             !account_state.is_frozen(),
@@ -2670,7 +2758,9 @@ pub(crate) mod tests {
         let account_state = run.account(&account);
         let (incumbent_attach, incumbent) = admit(&run, &account, Some("alpha"), None);
         let (lanes, _rx) = crate::admission::ExecLanes::detached_as(incumbent.connection_id);
-        let incumbent_id = run.bind_lanes(lanes, account.as_str(), Some("alpha"));
+        let incumbent_id = run
+            .bind_lanes(lanes, account.as_str(), Some("alpha"))
+            .expect("a committed connection binds");
 
         // A stranger claims the account and then goes away without ever
         // binding - the upgrade abandoned after the 101 - so the incumbent's own
@@ -2710,7 +2800,9 @@ pub(crate) mod tests {
         let account_state = run.account(&account);
         let (incumbent_attach, incumbent) = admit(&run, &account, Some("alpha"), None);
         let (lanes, _rx) = crate::admission::ExecLanes::detached_as(incumbent.connection_id);
-        let incumbent_id = run.bind_lanes(lanes, account.as_str(), Some("alpha"));
+        let incumbent_id = run
+            .bind_lanes(lanes, account.as_str(), Some("alpha"))
+            .expect("a committed connection binds");
 
         // The newcomer commits before the incumbent is closed, exactly as the
         // upgrade does it, and holds a handoff until it reads.
@@ -2993,7 +3085,9 @@ pub(crate) mod tests {
         let account_state = claim_account(&run, &account, Some("alpha"));
         let (incumbent_attach, incumbent) = admit(&run, &account, Some("alpha"), Some(key.clone()));
         let (lanes, _rx) = ExecLanes::detached_as(incumbent.connection_id);
-        let incumbent_id = run.bind_lanes(lanes, account.as_str(), Some("alpha"));
+        let incumbent_id = run
+            .bind_lanes(lanes, account.as_str(), Some("alpha"))
+            .expect("a committed connection binds");
 
         // A limit far below the tape, so it rests rather than filling: the
         // frontier only exists on an order the sweeper still has to judge.
@@ -3107,7 +3201,8 @@ pub(crate) mod tests {
         claim_account(&run, &account, Some("worker-1"));
         let (_data_attach, data) = admit(&run, &account, Some("worker-1"), None);
         let (data_lanes, _data_rx) = crate::admission::ExecLanes::detached_as(data.connection_id);
-        run.bind_lanes(data_lanes, account.as_str(), Some("worker-1"));
+        run.bind_lanes(data_lanes, account.as_str(), Some("worker-1"))
+            .expect("a committed connection binds");
 
         let (_exec_attach, exec) = admit(&run, &account, Some("worker-1"), None);
         assert_eq!(
@@ -3116,7 +3211,8 @@ pub(crate) mod tests {
             "the host's second leg presents the same callsign, not a claim"
         );
         let (exec_lanes, _exec_rx) = crate::admission::ExecLanes::detached_as(exec.connection_id);
-        run.bind_lanes(exec_lanes, account.as_str(), Some("worker-1"));
+        run.bind_lanes(exec_lanes, account.as_str(), Some("worker-1"))
+            .expect("a committed connection binds");
         assert_eq!(
             run.bound_lanes()
                 .iter()
@@ -3656,7 +3752,8 @@ pub(crate) mod tests {
         let (_first_attach, first) = admit(&run, &account, None, None);
         let (first_lanes, _first_rx) =
             crate::admission::ExecLanes::detached_as(first.connection_id);
-        run.bind_lanes(first_lanes, account.as_str(), None);
+        run.bind_lanes(first_lanes, account.as_str(), None)
+            .expect("a committed connection binds");
 
         let (_quiet_attach, quiet) = admit(&run, &account, None, None);
         assert_eq!(
@@ -3666,7 +3763,8 @@ pub(crate) mod tests {
         );
         let (second_lanes, _second_rx) =
             crate::admission::ExecLanes::detached_as(quiet.connection_id);
-        run.bind_lanes(second_lanes, account.as_str(), Some("worker-1"));
+        run.bind_lanes(second_lanes, account.as_str(), Some("worker-1"))
+            .expect("a committed connection binds");
 
         let (_third_attach, third) = admit(&run, &account, None, None);
         assert_eq!(
@@ -3687,7 +3785,8 @@ pub(crate) mod tests {
         let held_account = run.account(&held);
         let (_held_attach, held_conn) = admit(&run, &held, None, None);
         let (lanes, _rx) = crate::admission::ExecLanes::detached_as(held_conn.connection_id);
-        run.bind_lanes(lanes, held.as_str(), None);
+        run.bind_lanes(lanes, held.as_str(), None)
+            .expect("a committed connection binds");
         let _ = &held_account;
 
         // A TTL nothing has outlived yet spares even the unattended account,

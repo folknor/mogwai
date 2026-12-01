@@ -1464,17 +1464,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, mut passenger: Passen
         prio_tx,
         build_admission_limits(&state.cfg),
     );
-    let (command_tx, command_rx) = mpsc::channel(state.cfg.pending_command_acts);
     let boat_sim = passenger.ticket.boat().sim;
-    let dispatcher = spawn_command_dispatcher(
-        command_rx,
-        state.clone(),
-        lanes.clone(),
-        Arc::clone(&passenger.symbol),
-        Arc::clone(passenger.ticket.boat()),
-        Arc::clone(&passenger.account_state),
-        passenger.window.map(|window| window.end_ns),
-    );
     // This connection's own boat, and its own cursor on that boat's ring: a busy
     // river cannot lag a passenger subscribed to a quiet one, and loss here is a
     // property of the water this socket asked for.
@@ -1492,10 +1482,47 @@ async fn handle_socket(socket: WebSocket, state: AppState, mut passenger: Passen
     // Venue-originated execution output (a trigger fill nobody commanded)
     // is delivered through these lanes, so the run has to know about them for
     // as long as this connection lives.
-    let lane_id = state.run.bind_lanes(
+    let Some(lane_id) = state.run.bind_lanes(
         lanes.clone(),
         passenger.account_state.account_id.as_str(),
         passenger.presented_identity.as_deref(),
+    ) else {
+        // Displaced between its commit and here by an admission under another
+        // callsign. It held no lanes then, so the commit had nothing to close
+        // and this is the first point that can tell it. It is closed exactly
+        // as a bound incumbent would have been, and nothing below runs: no
+        // resume, no command dispatcher, no pump. Resuming or trading here
+        // would act on a book - the discarded one after a reset - that
+        // delivers this socket no swept output.
+        //
+        // The resume this connection may have owed, if it was returning to a
+        // frozen ledger, is not carried to whoever displaced it: a resume is
+        // relative to the binder's own river, and handing the obligation to
+        // another socket could retire an order a third one is serving.
+        tracing::info!(
+            account = %passenger.account_state.account_id.as_str(),
+            "a connection was evicted before it began reading; closing it",
+        );
+        drop(lanes.send_close(CloseSpec::evicted(
+            passenger.account_state.account_id.as_str(),
+        )));
+        drop(passenger.attach.take());
+        drop(out_tx);
+        drop(lanes);
+        close_writer(writer).await;
+        return;
+    };
+    // Spawned only once the bind has succeeded, so a connection that never
+    // reads can never have a command dispatched on its behalf.
+    let (command_tx, command_rx) = mpsc::channel(state.cfg.pending_command_acts);
+    let dispatcher = spawn_command_dispatcher(
+        command_rx,
+        state.clone(),
+        lanes.clone(),
+        Arc::clone(&passenger.symbol),
+        Arc::clone(passenger.ticket.boat()),
+        Arc::clone(&passenger.account_state),
+        passenger.window.map(|window| window.end_ns),
     );
     // Reading from here, which is what puts the account back in the sweep and
     // retires the continuity handoff this connection has held since its
@@ -1759,7 +1786,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, mut passenger: Passen
     }
     drop(out_tx);
     drop(lanes);
-    let mut writer = writer;
+    close_writer(writer).await;
+}
+
+/// Give the writer its grace to flush a close frame, then tear it down.
+async fn close_writer(mut writer: tokio::task::JoinHandle<()>) {
     if tokio::time::timeout(crate::admission::CLOSE_GRACE, &mut writer)
         .await
         .is_err()

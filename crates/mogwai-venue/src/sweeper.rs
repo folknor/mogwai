@@ -128,14 +128,15 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
             // account is the only way an order can end up on a river nobody
             // reads - and a frozen account is skipped here rather than swept
             // against a clock that no longer exists.
-            let all_accounts = sweep.run.accounts();
-            // Whether this run holds exactly one ledger, which is what the
-            // terminating breach below is conditioned on. Asked before the
-            // frozen filter, and asked through a named function so the question
-            // has one implementation a test can read rather than an expression
-            // buried in a loop.
-            let sole_ledger = holds_one_ledger(&all_accounts);
-            let attached_accounts: Vec<_> = all_accounts
+            //
+            // The `Arc`s taken here can outlive their ledgers: a reset or a TTL
+            // collection can replace one while this pass awaits. Every question
+            // the pass asks of them - attended, seated - is answered for the
+            // held ledger rather than the name, so a retired one reads frozen
+            // and unseated instead of borrowing its successor's connections.
+            let attached_accounts: Vec<_> = sweep
+                .run
+                .accounts()
                 .into_iter()
                 .filter(|account_state| !account_state.is_frozen())
                 .collect();
@@ -511,9 +512,8 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                 // books its own fills, settles its own positions and marks its
                 // own exposure against the same prices - which is what makes the
                 // tape common and the money private. Deliveries are separate
-                // too, since `deliver` attributes each frame to the account it
-                // is about - by the frame's own account id where it has one, and
-                // by order ownership otherwise.
+                // too, since `deliver` attributes each frame to the lanes of
+                // the ledger that produced it.
                 //
                 // The settlement marks are cloned per account rather than
                 // moved: a settlement instant belongs to the calendar, so every
@@ -597,14 +597,23 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     // those ledgers and a passenger can return to any of them,
                     // so they are the run, whether or not anyone is reading
                     // them this instant.
-                    if terminated && sole_ledger {
+                    //
+                    // Decided and published in one step by `complete_if_sole`,
+                    // never from a count taken at the top of this pass: the
+                    // run can open an account or replace this ledger while the
+                    // pass awaits, and a check followed by a separate publish
+                    // keeps that window open.
+                    if terminated
+                        && sweep.run.complete_if_sole(
+                            account_state.ledger,
+                            to_ns,
+                            to_ns.saturating_sub(sweep.run.started_ns),
+                        )
+                    {
                         tracing::warn!(
                             account = %account_state.account_id.as_str(),
                             "the venue's only account terminated; ending the run",
                         );
-                        sweep
-                            .run
-                            .complete(to_ns, to_ns.saturating_sub(sweep.run.started_ns));
                         boat.completed_sweep_passes
                             .fetch_add(1, std::sync::atomic::Ordering::Release);
                         break 'passes;
@@ -1196,25 +1205,6 @@ fn refuse(
     )
 }
 
-/// Whether this run holds exactly one ledger.
-///
-/// A frozen account counts, and that is the whole of what this function is for.
-/// The sweep skips frozen accounts because they have no boat and therefore no
-/// clock to be swept against, so every other question in that loop is asked of
-/// the attached set - and asking this one of the attached set is what let a
-/// breaching account end a run whose other ledgers were merely between sockets.
-/// The venue still holds those ledgers, with their positions, orders and
-/// balances, and a returning passenger can claim any of them; they are the run
-/// whether or not anyone is reading them at this instant.
-///
-/// It is a function rather than an expression in the loop so the question has
-/// one implementation, with a name, that a test can read. Written inline it was
-/// indistinguishable from the half-dozen other things that loop legitimately
-/// asks of the attached set.
-fn holds_one_ledger(accounts: &[Arc<crate::run::Account>]) -> bool {
-    accounts.len() == 1
-}
-
 fn readable_symbols<'a>(
     boats: impl Iterator<Item = (&'a str, crate::boatyard::BoatKey)>,
     mut is_seated_on: impl FnMut(&crate::boatyard::BoatKey) -> bool,
@@ -1279,8 +1269,11 @@ mod tests {
         let (_theirs_attach, theirs_conn) = crate::run::admit_for_test(&run, &theirs_account, None);
         let (mine, _my_rx) = ExecLanes::detached_as(mine_conn.connection_id);
         let (theirs, _their_rx) = ExecLanes::detached_as(theirs_conn.connection_id);
-        let mine_id = run.bind_lanes(mine, "MOGWAI-001", None);
-        run.bind_lanes(theirs, "MOGWAI-002", None);
+        let mine_id = run
+            .bind_lanes(mine, "MOGWAI-001", None)
+            .expect("a committed connection binds");
+        run.bind_lanes(theirs, "MOGWAI-002", None)
+            .expect("a committed connection binds");
         let first = run.account(&mine_account);
         let second = run.account(&theirs_account);
         let symbol = mogwai_protocol::Symbol::from(run.default_symbol.as_ref());
@@ -1313,9 +1306,99 @@ mod tests {
         // did, which is how the first version of this test came to pass against
         // the defect it names.
         assert!(
-            !holds_one_ledger(&held),
+            !run.complete_if_sole(second.ledger, 1, 1),
             "a run holding two ledgers must not end on one account's breach, \
              even while the other is between sockets"
+        );
+        assert!(run.completion().borrow().is_none());
+    }
+
+    /// The completion gate is decided at publication, against the ledger the
+    /// run holds by identity. A pass that outlived its ledger - replaced by a
+    /// reset while the pass awaited - must not end a run whose live ledger is
+    /// healthy, and a run that opened a second account after the pass began
+    /// must not end on the first one's breach.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_breach_ends_the_run_only_on_the_ledger_it_still_holds() {
+        let run = crate::run::test_run();
+        let account = AccountId::parse("MOGWAI-001").unwrap();
+        let retired = run.account(&account);
+        let successor = run.claim_account(&account, true, None, true);
+        assert_ne!(
+            retired.ledger, successor.ledger,
+            "the fixture must replace the ledger"
+        );
+        assert_eq!(
+            run.accounts().len(),
+            1,
+            "a replacement holds one ledger, never zero"
+        );
+        assert!(
+            !run.complete_if_sole(retired.ledger, 1, 1),
+            "a retired ledger's breach ended a run whose live ledger is healthy"
+        );
+        assert!(run.completion().borrow().is_none());
+
+        drop(run.account(&AccountId::parse("MOGWAI-002").unwrap()));
+        assert!(
+            !run.complete_if_sole(successor.ledger, 1, 1),
+            "a breach ended a run that holds a second ledger"
+        );
+        assert!(run.completion().borrow().is_none());
+    }
+
+    /// The other half: on the venue's one ledger the breach does end the run,
+    /// exactly once, and a later completion does not overwrite the pair a
+    /// receiver already read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_sole_ledgers_breach_ends_the_run_once() {
+        let run = crate::run::test_run();
+        let only = run.account(&AccountId::parse("MOGWAI-001").unwrap());
+        assert!(run.complete_if_sole(only.ledger, 5, 6));
+        assert!(
+            !run.complete(7, 8),
+            "the deadline arriving second must not republish"
+        );
+        assert_eq!(*run.completion().borrow(), Some((5, 6)));
+    }
+
+    /// A sweep pass holding an account whose ledger was replaced asks its
+    /// questions of that ledger, not of the name: it finds it frozen and
+    /// unseated even while the successor is attended and riding, so the pass
+    /// does not sweep the retired book on the successor's clock.
+    #[test]
+    fn a_retired_ledger_does_not_borrow_its_successors_attendance() {
+        let run = crate::run::test_run();
+        let account = AccountId::parse("MOGWAI-001").unwrap();
+        let retired = run.account(&account);
+        let successor = run.claim_account(&account, true, None, true);
+        let key = crate::boatyard::BoatKey::new(run.rivers.test_key("BTCUSDT"), 1.0).unwrap();
+        let observed = run.ledger_incarnation(&account);
+        let mut reservation = run
+            .reserve_admission(
+                account.as_str(),
+                None,
+                crate::registry::Seat {
+                    river: key.river().clone(),
+                    speed_micros: key.speed_micros(),
+                    start_ns: None,
+                },
+                false,
+                observed,
+            )
+            .unwrap();
+        let (_attach, _committed) = run
+            .commit_admission(&mut reservation, &successor, Some(key.clone()), true)
+            .expect("a live reservation commits");
+        assert!(!successor.is_frozen());
+        assert!(successor.is_seated_on(&key));
+        assert!(
+            retired.is_frozen(),
+            "a retired ledger borrowed its successor's attendance"
+        );
+        assert!(
+            !retired.is_seated_on(&key),
+            "a retired ledger borrowed its successor's ride"
         );
     }
 
@@ -1337,8 +1420,10 @@ mod tests {
         let (_theirs_attach, theirs_conn) = crate::run::admit_for_test(&run, &theirs_account, None);
         let (mine, mut my_rx) = ExecLanes::detached_as(mine_conn.connection_id);
         let (theirs, mut their_rx) = ExecLanes::detached_as(theirs_conn.connection_id);
-        run.bind_lanes(mine.clone(), "MOGWAI-001", None);
-        run.bind_lanes(theirs.clone(), "MOGWAI-002", None);
+        run.bind_lanes(mine.clone(), "MOGWAI-001", None)
+            .expect("a committed connection binds");
+        run.bind_lanes(theirs.clone(), "MOGWAI-002", None)
+            .expect("a committed connection binds");
         let order: mogwai_protocol::VenueOrderId = "V-1".into();
         let producer = run.account(&mine_account);
 
@@ -1422,7 +1507,8 @@ mod tests {
             .commit_admission(&mut reservation, &fresh, None, true)
             .expect("a live reservation commits");
         let (lanes, mut rx) = ExecLanes::detached_as(committed.connection_id);
-        run.bind_lanes(lanes, account.as_str(), Some("new"));
+        run.bind_lanes(lanes, account.as_str(), Some("new"))
+            .expect("a committed connection binds");
 
         let fill = |venue_order_id: &str| {
             vec![VenueMessage::OrderFilled(mogwai_protocol::OrderFilled {
@@ -1482,8 +1568,10 @@ mod tests {
         let (_theirs_attach, theirs_conn) = crate::run::admit_for_test(&run, &theirs_account, None);
         let (mine, mut my_rx) = ExecLanes::detached_as(mine_conn.connection_id);
         let (theirs, mut their_rx) = ExecLanes::detached_as(theirs_conn.connection_id);
-        run.bind_lanes(mine.clone(), "MOGWAI-001", None);
-        run.bind_lanes(theirs.clone(), "MOGWAI-002", None);
+        run.bind_lanes(mine.clone(), "MOGWAI-001", None)
+            .expect("a committed connection binds");
+        run.bind_lanes(theirs.clone(), "MOGWAI-002", None)
+            .expect("a committed connection binds");
 
         // The shape a risk flatten produces: a venue-minted id under the
         // reserved prefix, never seen by any dispatcher.
@@ -1550,8 +1638,10 @@ mod tests {
         let (_theirs_attach, theirs_conn) = crate::run::admit_for_test(&run, &theirs_account, None);
         let (mine, mut my_rx) = ExecLanes::detached_as(mine_conn.connection_id);
         let (theirs, mut their_rx) = ExecLanes::detached_as(theirs_conn.connection_id);
-        run.bind_lanes(mine.clone(), "MOGWAI-001", None);
-        run.bind_lanes(theirs.clone(), "MOGWAI-002", None);
+        run.bind_lanes(mine.clone(), "MOGWAI-001", None)
+            .expect("a committed connection binds");
+        run.bind_lanes(theirs.clone(), "MOGWAI-002", None)
+            .expect("a committed connection binds");
 
         let events = vec![VenueMessage::AccountState(mogwai_protocol::AccountState {
             account_id: AccountId::parse("MOGWAI-002").expect("a legal account label"),

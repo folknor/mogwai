@@ -43,7 +43,11 @@ configured liquidation band as the fallback book where no pair was recorded -
 and then locks. A terminating breach on a venue serving one
 account ends the run, since its only account is dead and there is nothing left
 to serve; on a shared exchange it does not, because one subagent breaching must
-not take down the batch. Enforcement without the flatten would be a
+not take down the batch. Which of the two the venue is gets decided at the
+instant the run would end, under the lock every account mint, reset and
+collection takes, and against the ledger the run holds by identity: a sweep
+pass whose ledger was replaced while it ran, or that began before a second
+account opened, ends nothing. Enforcement without the flatten would be a
 report; the flatten is what makes a forward claim mean anything, because a
 strategy that would have been liquidated actually is.
 

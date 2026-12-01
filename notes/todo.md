@@ -609,27 +609,40 @@ classes.
 
 ## Venue and protocol
 
-- **A sweep pass that outlived its ledger still acts on it.** Swept frames are
-  routed by ledger identity, so a pass holding an `Arc<Account>` that a reset
-  or TTL collection replaced cannot reach the successor's lanes. The pass
-  itself still runs, though: `Account::is_frozen` and `is_seated_on` look the
-  account up by name in the registry, so a stale `Arc` borrows the
-  successor's attendance and ride and is swept; and `sole_ledger` is sampled
-  at the top of the pass, so a terminating breach on the retired ledger, or a
-  stale count that missed an account opened mid-pass, calls `Run::complete`
-  and ends a run whose live ledger is healthy. The completion check and its
-  publication need ordering against ledger replacement and account creation
-  in one step; a check followed by a separate `complete` call keeps the
-  window.
+- **A sweep pass mutates a ledger that froze or resumed under it.** Ledger
+  identity now keeps a pass off a replaced ledger, but not off the same
+  ledger changing attendance mid-pass: the pass checks `is_seated_on`, awaits
+  the engine lock, then applies; the ledger's last socket can leave (freeze)
+  or a returning one can resume and rebase in between, and the cancel-
+  unreadable phase can see an empty seat set after the attendance filter and
+  cancel resting orders on a ledger that froze meanwhile. Enforcing the
+  freeze contract at mutation time needs sweep application ordered against
+  freeze and resume on that ledger.
 
-- **A socket evicted before it binds trades a detached book.** A connection
-  that commits and pauses before `bind_lanes` can be displaced by a later
-  admission with a different callsign: its record goes, but it had no lanes
-  to close. `begin_reading` then silently finds no record and `bind_lanes`
-  returns the lane id anyway, so the handler resumes and accepts commands -
-  on the discarded ledger after a reset, on the shared one otherwise - while
-  receiving no swept output. Binding should report failure, and a successful
-  bind should gate resuming the ledger and accepting commands.
+- **Resume work is owned by whichever binder gets there, not by the ledger.**
+  The returning resume (`retire_off_river` plus rebase) is decided per
+  connection at commit (`resumed_from_freeze`) and run by that connection's
+  handler, relative to its own river. Two same-callsign legs on two rivers:
+  the owing one can stall before the engine work while the other binds and
+  trades, and the delayed retirement then cancels the other leg's orders; an
+  owing connection released or evicted before binding leaves the retirement
+  undone. Moving a boolean between connections is wrong (it is river-
+  relative). Needs a ledger-owned obligation that other binders wait on and
+  that only a successful engine transition discharges.
+
+- **A run ended by a terminating breach does not stop its listener.**
+  `Run::complete` from the sweep tells sockets and background tasks to stop,
+  but `serve.rs` drains the listener only on the deadline task's `stop_tx`,
+  a signal or a fault, so a breach-completed run with no deadline keeps
+  accepting upgrades. The shutdown future should also wake on completion.
+
+- **A first mint by `POST /accounts` during a `/ws` reservation is not
+  refused.** `/ws` checks the unopened terms and reserves, then awaits
+  placement; `POST /accounts` can open the account with custom terms in that
+  window (`ensure` leaves the identity alone under a pending reservation, so
+  the admission's own mint can still commit), and the claim reuses the newly
+  opened ledger the checks never saw. Needs opening to be excluded by a
+  pending reservation, or the admission to revalidate the ledger it claims.
 
 - **A caller-supplied hedged position id can merge with a minted one.** Under
   hedging a supplied `position_id` keys the position verbatim and nothing
@@ -651,15 +664,6 @@ classes.
   fill without migrating the stored `(symbol, position_id)` keys. The venue
   sets the mode once per run before any fill; the standalone setter does not
   say so or refuse a populated book.
-
-- **A refused `/ws` upgrade can leave a registry entry nothing collects.**
-  `ConnectionRegistry::incarnation` creates the account's entry as a side
-  effect, and the upgrade samples it before any refusal. The TTL reaper
-  iterates the run's accounts, not the registry, so an entry created for an
-  account id that never opened a ledger has no account to be collected
-  through and appears to live for the run. Found by reading; impact
-  unmeasured. Sample without creating, or have collection also sweep entries
-  with no account and no attendance.
 
 - **One residual divergence between the boat implementation and the glossary's
   Boat entry.** The two concrete divergences the cold review raised landed on

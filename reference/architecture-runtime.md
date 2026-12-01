@@ -152,21 +152,36 @@ exists to exercise a consumer's live path rather than to simulate an account
 nobody is trading. The consequence to state in any claim is that a run spanning
 a disconnect has a gap in its risk history.
 
-"Its last passenger" is counted from the attach, not from the outbound lane a
-socket binds after its upgrade completes. The lane table alone cannot answer
-whether anybody is reading an account: an eviction retires the incumbent's lane
-immediately, while the newcomer binds its own only once its handler runs - and
-never at all if it abandons the upgrade. A socket is therefore counted onto its
-account before the 101 and off it when its lane is released - or when its
-passenger is dropped, if it never bound one, which is what covers the abandoned
-upgrade. The two are deliberately not the same instant: the writer's close
-frame outlives the lane, and holding the account counted-in for that grace would
-keep it in the sweep after nothing is reading it. The freeze fires when neither
-a lane nor an attach is left. Without that count the evicted incumbent's
-teardown found no lane, resolved no account and simply returned, leaving the
-ledger attached with zero passengers: never TTL-collected, and still swept
-while riding no boat, which cancelled the very resting orders the freeze
-exists to preserve.
+"Its last passenger" is counted from the admission's commit, not from the
+outbound lane a socket binds after its upgrade completes. The lane alone cannot
+answer whether anybody is reading an account: an eviction retires the
+incumbent's lane immediately, while the newcomer binds its own only once its
+handler runs - and never at all if it abandons the upgrade. So the connection
+registry holds one record per connection from the commit, before the 101, and
+a committed record that has not yet bound holds a continuity handoff; the
+account is attended while any record reads or any handoff is outstanding, and
+freezes when neither is left. A record goes when its lane is released - or
+when its passenger is dropped, if it never bound one, which is what covers the
+abandoned upgrade. The two are deliberately not the same instant: the writer's
+close frame outlives the lane, and holding the account attended for that grace
+would keep it in the sweep after nothing is reading it.
+
+Attendance and rides are answered per ledger, not per account name. A record
+carries the `Account::ledger` it was committed onto, and a holder of a ledger
+that a reset or a TTL collection has since replaced - a sweep pass that was
+awaiting when it happened - finds that ledger frozen and riding nothing rather
+than borrowing the successor's connections under the shared name.
+
+A connection can be displaced between its commit and its bind, by an admission
+under another callsign. It held no lanes, so the commit had nothing to close,
+and its bind is the first point that can tell it: binding reports failure, and
+the handler closes the socket with the ordinary eviction close without resuming
+the ledger, spawning a command dispatcher or reading a command. Otherwise it
+would trade a book - the discarded one after a reset - that delivers it no
+swept output. A resume that such a connection owed, returning to a frozen
+ledger, is not carried to whoever displaced it, because retirement is relative
+to the binder's own river and handing it to another socket could retire an
+order a third one is serving.
 
 Resuming re-bases the book, because a returning boat is not the one that left. A
 cursor is placed at its river's origin, so a frozen order's scan frontier - the
@@ -238,13 +253,23 @@ The setting is on the readiness record and on `GET /health`, so a consumer
 whose restart takes longer than the TTL can assert on the fact rather than
 discover it as a clean ledger, whether or not it spawned the venue.
 Collection races the very reconnect it exists to give up on, so the removal
-re-derives "unattended, and no admission pending" under the registry lock
-rather than acting on the sweep's earlier read: an account reclaimed between
-its expiry and its collection is spared, and an admission that sampled the
-ledger's identity before a collection is refused at its reservation - ledger
-incarnations are minted from one registry-wide counter, so a collected and
-recreated account can never wear an identity an in-flight admission already
-observed.
+re-derives "unattended, no admission pending, and frozen for the whole TTL"
+under the registry lock rather than acting on the sweep's earlier read: an
+account reclaimed between its expiry and its collection is spared, one that
+reattached and froze again is judged on its new freeze, and an admission that
+sampled the ledger's identity before a collection is refused at its
+reservation, which never recreates a missing entry - ledger incarnations are
+minted from one registry-wide counter, so a collected and recreated account
+can never wear an identity an in-flight admission already observed.
+
+An upgrade's identity sample creates the registry entry it samples, so the
+identity it names is the one the reservation will find. An upgrade refused
+after that sample mints no ledger, and the account walk never sees its entry,
+so the same TTL also collects registry entries no ledger was ever minted into.
+With the TTL at zero they stay for the process, as accounts do. The first mint
+into such an entry restarts its freeze clock, and, when no admission holds it
+reserved, moves its identity: a sample taken against the empty entry decided
+its checks against an account that did not exist.
 
 A connection that names no account is served under the venue's default account.
 That exists for the ephemeral single-consumer venue, where making the one consumer
