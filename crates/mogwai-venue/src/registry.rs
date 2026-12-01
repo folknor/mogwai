@@ -197,8 +197,32 @@ struct ConnectionRecord {
     /// the first to close cannot take the ride away from the second, and there
     /// is no separate release to forget.
     ride: Option<BoatKey>,
+    /// Which ride of this ledger on `ride` the record belongs to. See
+    /// [`RideEpoch`]. Meaningless while `ride` is `None`.
+    epoch: RideEpoch,
     lanes: Option<ExecLanes>,
 }
+
+/// One continuous ride of one ledger on one boat key.
+///
+/// The key, the hull's liveness and the ledger's own state cannot say whether
+/// the ride that authorized some prepared evidence is the ride present now: a
+/// ledger whose last connection on a hull leaves can board the same live hull
+/// again (another ledger keeping it placed) while a sweep walks, and every one
+/// of those still matches at apply. The epoch is what changes.
+///
+/// Minted from a registry-wide counter when a commit leaves a (ledger, key)
+/// pair held that no record held before the transaction, shared by every
+/// record on the pair, and ended when the last of them is removed. A commit
+/// that evicts the incumbent and installs its successor on the same pair keeps
+/// it: the continuity lease means the ledger was never unattended there. A
+/// reset is a new ledger, so it rides under a new epoch even on the same key.
+///
+/// Read under the engine guard with the rest of `awake_seats`, which keeps the
+/// point-in-time registry snapshot the linearization point for a ride-local
+/// write: a release before it refuses, one after it is ordered after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RideEpoch(u64);
 
 /// An admission in flight, holding exclusive authority over one account while
 /// the fallible work happens outside the lock.
@@ -426,6 +450,9 @@ pub(crate) struct ConnectionRegistry {
     /// what keeps a recreated entry from wearing an identity an in-flight
     /// admission sampled off its predecessor. See the module docs.
     next_incarnation: AtomicU64,
+    /// The mint for [`RideEpoch`]s, registry-wide so an epoch is never reused
+    /// by any ledger on any key.
+    next_ride_epoch: AtomicU64,
 }
 
 impl ConnectionRegistry {
@@ -435,6 +462,7 @@ impl ConnectionRegistry {
             next_reservation: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
             next_incarnation: AtomicU64::new(1),
+            next_ride_epoch: AtomicU64::new(1),
         })
     }
 
@@ -668,6 +696,20 @@ impl ConnectionRegistry {
                     _ => true,
                 }
         };
+        // The ride this connection joins, decided over the table as it stood
+        // before the transaction rather than after the eviction below: an
+        // incumbent replaced on the same (ledger, key) leaves no observable
+        // gap, so its successor continues its ride. See `RideEpoch`.
+        let epoch = ride
+            .as_ref()
+            .and_then(|key| {
+                entry
+                    .connections
+                    .iter()
+                    .find(|conn| conn.ledger == ledger && conn.ride.as_ref() == Some(key))
+                    .map(|conn| conn.epoch)
+            })
+            .unwrap_or_else(|| RideEpoch(self.next_ride_epoch.fetch_add(1, Ordering::Relaxed)));
         let displaced: Vec<BoundLane> = entry
             .connections
             .iter_mut()
@@ -697,6 +739,7 @@ impl ConnectionRegistry {
             ledger,
             phase: Phase::Committed,
             ride,
+            epoch,
             lanes: None,
         });
         entry.handoffs += 1;
@@ -954,8 +997,10 @@ impl ConnectionRegistry {
         })
     }
 
-    /// The boats `ledger` rides, or `None` while it is frozen - both answered
-    /// from one snapshot of the connection table.
+    /// The boats `ledger` rides, each with the epoch of the ride on it, or
+    /// `None` while it is frozen - all answered from one snapshot of the
+    /// connection table. A key appears once per record holding it, every copy
+    /// carrying the same epoch.
     ///
     /// Asking `is_frozen` and then `is_seated_on` takes two snapshots, and a
     /// last connection leaving between them reads as an attended ledger seated
@@ -964,7 +1009,11 @@ impl ConnectionRegistry {
     /// acquisition cannot disagree with itself. The sweep asks this while
     /// holding the ledger's engine guard, so the answer is the state its
     /// mutation is ordered at.
-    pub(crate) fn awake_seats(&self, account_id: &str, ledger: u64) -> Option<Vec<BoatKey>> {
+    pub(crate) fn awake_seats(
+        &self,
+        account_id: &str,
+        ledger: u64,
+    ) -> Option<Vec<(BoatKey, RideEpoch)>> {
         let entries = self.locked();
         let entry = entries.get(account_id)?;
         if !entry.attends(ledger) {
@@ -975,7 +1024,7 @@ impl ConnectionRegistry {
                 .connections
                 .iter()
                 .filter(|conn| conn.ledger == ledger)
-                .filter_map(|conn| conn.ride.clone())
+                .filter_map(|conn| conn.ride.clone().map(|key| (key, conn.epoch)))
                 .collect(),
         )
     }
@@ -1161,6 +1210,84 @@ mod tests {
 
     fn ride(speed: f64) -> BoatKey {
         BoatKey::new(RiverKey::synthetic(1), speed).expect("a legal speed")
+    }
+
+    /// The one epoch `ledger` of `A` rides `ride(1.0)` under.
+    fn epoch_of(registry: &ConnectionRegistry, ledger: u64) -> RideEpoch {
+        let seats = registry
+            .awake_seats("A", ledger)
+            .expect("the ledger is awake");
+        let mut epochs: Vec<_> = seats
+            .into_iter()
+            .filter(|(key, _)| *key == ride(1.0))
+            .map(|(_, epoch)| epoch)
+            .collect();
+        epochs.dedup();
+        assert_eq!(epochs.len(), 1, "every record on one pair shares its epoch");
+        epochs[0]
+    }
+
+    fn admit(registry: &std::sync::Arc<ConnectionRegistry>, callsign: &str, ledger: u64) -> u64 {
+        let incarnation = registry.incarnation("A");
+        let mut reservation = registry
+            .reserve("A", Some(callsign), seat(), false, incarnation)
+            .unwrap();
+        registry
+            .commit(&mut reservation, ledger, Some(ride(1.0)), true)
+            .expect("an exclusive reservation commits")
+            .connection_id
+    }
+
+    /// The leave-and-return the sweep cannot see from key, hull and engine
+    /// state: the ledger's last record on the key goes and a new one boards
+    /// the same key. The ride is a different one.
+    #[test]
+    fn a_ledger_that_leaves_and_boards_the_same_key_rides_a_new_epoch() {
+        let registry = sampled();
+        let first = admit(&registry, "one", 0);
+        let before = epoch_of(&registry, 0);
+        registry.release("A", first);
+        assert_eq!(registry.awake_seats("A", 0), None);
+        admit(&registry, "one", 0);
+        assert_ne!(epoch_of(&registry, 0), before);
+    }
+
+    /// The companion: one of two legs sharing the key leaves, and the ride the
+    /// other is still on continues.
+    #[test]
+    fn one_of_two_legs_on_a_key_leaving_keeps_the_epoch() {
+        let registry = sampled();
+        let first = admit(&registry, "one", 0);
+        let before = epoch_of(&registry, 0);
+        admit(&registry, "one", 0);
+        assert_eq!(epoch_of(&registry, 0), before);
+        registry.release("A", first);
+        assert_eq!(epoch_of(&registry, 0), before);
+    }
+
+    /// An eviction onto the same key is one transaction: the ledger is never
+    /// unattended there, so the successor continues the incumbent's ride.
+    #[test]
+    fn an_eviction_onto_the_same_key_keeps_the_epoch() {
+        let registry = sampled();
+        admit(&registry, "one", 0);
+        let before = epoch_of(&registry, 0);
+        admit(&registry, "two", 0);
+        assert_eq!(epoch_of(&registry, 0), before);
+    }
+
+    /// A reset is a new ledger, so it rides a new epoch even on the same key.
+    #[test]
+    fn a_reset_onto_the_same_key_rides_a_new_epoch() {
+        let registry = sampled();
+        admit(&registry, "one", 0);
+        let before = epoch_of(&registry, 0);
+        let mut reservation = registry
+            .reserve("A", Some("two"), seat(), true, registry.incarnation("A"))
+            .unwrap();
+        drop(registry.commit(&mut reservation, 1, Some(ride(1.0)), true));
+        assert_eq!(registry.awake_seats("A", 0), None);
+        assert_ne!(epoch_of(&registry, 1), before);
     }
 
     #[test]

@@ -20,9 +20,13 @@
 //! a span at that symbol's price extreme. The tape thread records the high and
 //! the low that river reached (`crate::extremes`), and the sweeper replays those
 //! two readings in the order the tape reached them before observing the close.
-//! Two valuations per pass answer what thousands would have, the engine lock is
-//! still taken once, and the tape thread's whole contribution is two comparisons
-//! per tick.
+//! Two valuations per pass answer what thousands would have for a fixed floor,
+//! the engine lock is still taken once, and the tape thread's whole
+//! contribution is two comparisons per tick. They do not for a peak-equity
+//! trailing drawdown: its floor rises with the running peak, so an interior
+//! print that is neither extreme can breach a floor raised earlier in the same
+//! span. That is a known gap until the sequencer observes every print in
+//! record order; see `crate::extremes`.
 //!
 //! That is exact for an account on one river. An account rides as many rivers as
 //! its passengers have boarded, and the sweeper judges its policy once per due

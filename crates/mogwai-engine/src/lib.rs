@@ -400,6 +400,58 @@ fn position_unrealized_checked(
     def.unrealized(qty, avg_px, mark_px)
 }
 
+/// One position row's contribution to equity at `mark_px`: market value for an
+/// equity, unrealized for every other marked class. Shared by
+/// [`Engine::valuation_snapshot`] and [`ValuationSnapshot::value_at`].
+fn valued_row(
+    def: &mogwai_protocol::InstrumentDef,
+    qty: Decimal,
+    avg_px: Decimal,
+    mark_px: Decimal,
+) -> Option<Decimal> {
+    if matches!(def.class, mogwai_protocol::InstrumentClass::Equity { .. }) {
+        def.notional(qty, mark_px)
+    } else {
+        position_unrealized_checked(def, qty, avg_px, mark_px)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SnapshotRow {
+    def: mogwai_protocol::InstrumentDef,
+    qty: Decimal,
+    avg_px: Decimal,
+}
+
+/// An account's equity in one currency as a function of one symbol's price,
+/// frozen by [`Engine::valuation_snapshot`].
+#[derive(Debug, Clone)]
+pub struct ValuationSnapshot {
+    /// Every term that does not move with the symbol, summed exactly. `None`
+    /// when one of them could not be valued, which makes every reading `None`
+    /// as it would in `valuation_at`.
+    fixed: Option<ExactSum>,
+    /// Base-asset balances whose pricing pair is the moving symbol.
+    spot: Vec<Decimal>,
+    /// The moving symbol's own position rows.
+    rows: Vec<SnapshotRow>,
+}
+
+impl ValuationSnapshot {
+    /// Equity with the moving symbol priced at `px`.
+    #[must_use]
+    pub fn value_at(&self, px: Decimal) -> Option<Decimal> {
+        let mut total = self.fixed?;
+        for amount in &self.spot {
+            total.add(amount.checked_mul(px)?);
+        }
+        for row in &self.rows {
+            total.add(valued_row(&row.def, row.qty, row.avg_px, px)?);
+        }
+        total.to_decimal_checked()
+    }
+}
+
 /// [`position_unrealized_checked`], saturating in the direction of the P and L
 /// on overflow.
 ///
@@ -1165,23 +1217,14 @@ impl Engine {
     /// What this account would be worth in `currency` if the named symbols were
     /// priced at the given prices instead of at their last marks.
     ///
-    /// This is what makes tick-resolution risk possible without a tick-resolution
-    /// evaluation. Equity is monotone in the price of a held instrument, so its
-    /// extreme over a span is attained at a price extreme; asking this question
-    /// at the span's high and its low answers what a per-tick walk would have
-    /// found, at two evaluations rather than thousands. The engine lock is taken
-    /// once, by the sweeper, exactly as before.
-    ///
-    /// Monotone, not linear, and the distinction is load-bearing now that the
-    /// derivative contribution runs the instrument's own arithmetic. A linear
-    /// class contributes `(mark - avg) * qty * multiplier`, which is affine in
-    /// `mark`; an `Inverse` contributes `(1/avg - 1/mark) * qty * multiplier`,
-    /// which is strictly convex or concave and never affine. What the two-point
-    /// evaluation actually needs is only that the contribution never turns
-    /// around inside the span, and `-1/mark` is monotonically increasing over
-    /// every positive price, so it does not. The property fails only at a price
-    /// of zero, which is not a price the tape's extremes can take and which
-    /// [`position_unrealized_checked`] answers as zero in any case.
+    /// The sweeper asks this at a span's high and low. Equity is monotone in the
+    /// price of a held instrument (a linear class is affine in the mark, an
+    /// `Inverse` is reciprocal but never turns around over positive prices), so
+    /// the span's extremes are where equity is extreme. That is not the
+    /// tick-resolution answer for a peak-equity trailing drawdown, whose floor
+    /// moves with the running peak: equity 100, 130, 110, 140 breaches a 15
+    /// allowance at 110 while both extremes clear. The ordered replacement is
+    /// [`Engine::valuation_snapshot`], valued at every print in record order.
     ///
     /// An override for a symbol the account does not hold changes nothing, and a
     /// symbol with no override keeps its last mark - so a span on one river
@@ -1247,15 +1290,92 @@ impl Engine {
             // helper still values a flat row as zero if one is present, so
             // the contribution is defined independently of position cleanup.
             let mark_px = overridden(symbol).unwrap_or(position.mark_px);
-            let contribution =
-                if matches!(def.class, mogwai_protocol::InstrumentClass::Equity { .. }) {
-                    def.notional(position.qty, mark_px)?
-                } else {
-                    position_unrealized_checked(def, position.qty, position.avg_px, mark_px)?
-                };
-            total.add(contribution);
+            total.add(valued_row(def, position.qty, position.avg_px, mark_px)?);
         }
         total.to_decimal_checked()
+    }
+
+    /// Freeze everything [`Engine::valuation_at`] would read for `currency`
+    /// except the price of `symbol`, so a caller can value the account at many
+    /// prints of that one river without holding the engine.
+    ///
+    /// This is the valuation half of ordered policy evidence: a sequencer walk
+    /// observes every print of its ride in record order, and between two commits
+    /// nothing in the book moves but that price. It is exact rather than fitted.
+    /// Two valuations cannot recover the function, because an inverse
+    /// contribution is reciprocal in the price and a spot base asset may switch
+    /// pricing pair once the overridden symbol counts as priced; the snapshot
+    /// keeps the terms and reruns the same checked arithmetic, so
+    /// [`ValuationSnapshot::value_at`] answers exactly what `valuation_at`
+    /// answers with that one override, `None` included.
+    ///
+    /// A snapshot is valid only until the next engine write; the caller owns
+    /// the check that nothing committed since it was taken.
+    #[must_use]
+    pub fn valuation_snapshot(&self, currency: &str, symbol: &Symbol) -> ValuationSnapshot {
+        let priced = |candidate: &Symbol| -> bool {
+            candidate == symbol || self.last_marks.contains_key(candidate)
+        };
+        let mut fixed = Some(ExactSum::from_term(
+            self.account
+                .balances
+                .get(currency)
+                .copied()
+                .unwrap_or(Decimal::ZERO),
+        ));
+        let mut spot = Vec::new();
+        for (held_currency, amount) in &self.account.balances {
+            if held_currency == currency || amount.is_zero() {
+                continue;
+            }
+            let chosen = self
+                .instruments
+                .iter()
+                .filter(|(_, def)| {
+                    def.class.base_currency() == Some(held_currency.as_str())
+                        && def.class.settlement_currency() == currency
+                })
+                .map(|(candidate, _)| candidate)
+                .filter(|candidate| priced(candidate))
+                .min();
+            match chosen {
+                Some(chosen) if chosen == symbol => spot.push(*amount),
+                Some(chosen) => {
+                    let term = self
+                        .last_marks
+                        .get(chosen)
+                        .and_then(|price| amount.checked_mul(*price));
+                    match (term, fixed.as_mut()) {
+                        (Some(term), Some(sum)) => sum.add(term),
+                        _ => fixed = None,
+                    }
+                }
+                None => fixed = None,
+            }
+        }
+        let mut rows = Vec::new();
+        for ((position_symbol, _), position) in &self.account.positions {
+            let Some(def) = self.instruments.get(position_symbol) else {
+                continue;
+            };
+            if !def.class.is_marked() || def.class.settlement_currency() != currency {
+                continue;
+            }
+            if position_symbol == symbol {
+                rows.push(SnapshotRow {
+                    def: def.clone(),
+                    qty: position.qty,
+                    avg_px: position.avg_px,
+                });
+                continue;
+            }
+            let term = valued_row(def, position.qty, position.avg_px, position.mark_px);
+            match (term, fixed.as_mut()) {
+                (Some(term), Some(sum)) => sum.add(term),
+                _ => fixed = None,
+            }
+        }
+        ValuationSnapshot { fixed, spot, rows }
     }
 
     #[must_use]
@@ -14560,6 +14680,81 @@ mod tests {
             Some(Decimal::ZERO),
             "a flat row is worth zero, not unanswerable"
         );
+    }
+
+    /// An inverse contribution is reciprocal in the price, so no line through
+    /// two valuations reproduces it; the snapshot reruns the row arithmetic and
+    /// agrees with `valuation_at` at every price, including off the line.
+    #[test]
+    fn a_valuation_snapshot_is_exact_for_an_inverse_position() {
+        let mut e = inverse_engine();
+        inverse_position(&mut e);
+        let symbol = Symbol::from("XBTUSD");
+        let snapshot = e.valuation_snapshot("XBT", &symbol);
+        for px in [50, 100, 200, 400] {
+            let px = Decimal::from(px);
+            assert_eq!(
+                snapshot.value_at(px),
+                e.valuation_at("XBT", &[(Symbol::clone(&symbol), px)]),
+                "snapshot and valuation_at disagree at {px}"
+            );
+        }
+        assert_eq!(
+            snapshot.value_at(Decimal::from(50)),
+            Some(Decimal::from(-10))
+        );
+    }
+
+    /// The overridden symbol counts as priced, so a spot base asset can switch
+    /// its pricing pair to it even when the standing valuation used another
+    /// pair; and an unpriceable fixed term answers `None` at every price.
+    #[test]
+    fn a_valuation_snapshot_follows_the_override_pricing_choice_and_none() {
+        let template = default_instruments()
+            .into_iter()
+            .find(|def| def.symbol.as_ref() == "BTCUSDT")
+            .expect("the default spot instrument");
+        let mut alpha = template.clone();
+        alpha.symbol = "ALPHA".into();
+        let mut zed = template;
+        zed.symbol = "ZED".into();
+        let mut e = Engine::build(EngineConfig {
+            account_id: test_account_id(),
+            instruments: vec![alpha, zed],
+            balances: HashMap::from([
+                ("BTC".to_owned(), Decimal::from(2)),
+                ("USDT".to_owned(), Decimal::from(10)),
+            ]),
+            fill_seed: 7,
+            oms_type: mogwai_protocol::OmsType::Netting,
+            id_namespace: None,
+        });
+        e.last_marks.insert("ZED".into(), Decimal::from(300));
+        assert_eq!(e.valuation_in("USDT"), Some(Decimal::from(610)));
+        let alpha = Symbol::from("ALPHA");
+        let snapshot = e.valuation_snapshot("USDT", &alpha);
+        for px in [90, 100, 110] {
+            let px = Decimal::from(px);
+            assert_eq!(
+                snapshot.value_at(px),
+                e.valuation_at("USDT", &[(Symbol::clone(&alpha), px)]),
+                "the override makes ALPHA the pricing pair at {px}"
+            );
+        }
+        assert_eq!(
+            snapshot.value_at(Decimal::from(100)),
+            Some(Decimal::from(210))
+        );
+
+        let zed = Symbol::from("ZED");
+        e.last_marks.clear();
+        e.account.balances.insert("ETH".to_owned(), Decimal::ONE);
+        let snapshot = e.valuation_snapshot("USDT", &zed);
+        assert_eq!(
+            e.valuation_at("USDT", &[(Symbol::clone(&zed), Decimal::ONE)]),
+            None
+        );
+        assert_eq!(snapshot.value_at(Decimal::ONE), None);
     }
 
     /// `order_hold_entry` declines a `Resting::Held` child before it

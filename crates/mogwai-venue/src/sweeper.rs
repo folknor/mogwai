@@ -162,6 +162,15 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
             // after a return would book a pass against marks never asked for
             // on its behalf.
             let mut gathered = vec![false; attached_accounts.len()];
+            // The rides each gathered account's inputs were taken under, from
+            // the same guarded snapshot that authorized the gather. Apply
+            // requires the same epoch for its boat: a ledger that left the hull
+            // and boarded it again while this pass walked matches on key, hull
+            // and engine state, and only the epoch says the ride changed. See
+            // `RideEpoch`.
+            let mut gathered_rides: Vec<
+                Vec<(crate::boatyard::BoatKey, crate::registry::RideEpoch)>,
+            > = vec![Vec::new(); attached_accounts.len()];
             for (index, account_state) in attached_accounts.iter().enumerate() {
                 let mut engine = account_state.engine.lock().await;
                 // Attendance and seats re-read under the engine guard, in one
@@ -175,6 +184,8 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     continue;
                 };
                 gathered[index] = true;
+                gathered_rides[index] = seats.clone();
+                let seats: Vec<_> = seats.into_iter().map(|(key, _)| key).collect();
                 // What this account's own cursors are actually reading right
                 // now. Its order outside this set rests on a river no cursor of
                 // its own reads: the sweep decides a scan only for an account
@@ -565,10 +576,25 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     // could be on a replacement placed while this pass
                     // walked. If this hull is still placed after the
                     // snapshot, the ride is on it. See `Boat::is_wound_down`.
-                    if !account_state
-                        .awake_seats()
-                        .is_some_and(|seats| seats.contains(&boat_key))
-                        || boat.is_wound_down()
+                    //
+                    // And the ride must be the one the gather was taken
+                    // under. A mismatch drops the whole batch, and what that
+                    // costs is stated: the boat frontier has already moved,
+                    // so an obligation in this span that the new ride earned
+                    // (funding after its return, say) is never booked for it.
+                    // The batch cannot tell that charge from one in the gap or
+                    // a pre-return hit or extreme, so it authorizes none of
+                    // them; a per-ride cursor is what will let the new ride
+                    // resume from its own cut instead.
+                    let gathered_epoch = gathered_rides[index]
+                        .iter()
+                        .find(|(key, _)| *key == boat_key)
+                        .map(|(_, epoch)| *epoch);
+                    if !account_state.awake_seats().is_some_and(|seats| {
+                        seats
+                            .iter()
+                            .any(|(key, epoch)| *key == boat_key && Some(*epoch) == gathered_epoch)
+                    }) || boat.is_wound_down()
                     {
                         continue;
                     }
@@ -1133,12 +1159,14 @@ fn deliver(
 /// limit, forever for a trailing drawdown - and it is read by the order-entry
 /// gate rather than here.
 ///
-/// Evaluated at tick resolution in `symbol`, which is what `span` buys. Equity
-/// is linear in each price it depends on, so holding every other price fixed,
-/// its extreme over the span is attained at one of `symbol`'s two price
-/// extremes: replaying them in the order the tape reached them reproduces what
-/// a per-tick walk of that river would have found, at two valuations rather
-/// than thousands. A spike that opened and closed between two passes now spends
+/// Evaluated at `symbol`'s two price extremes, which is what `span` buys. Equity
+/// is monotone in each price it depends on, so holding every other price fixed,
+/// its extreme over the span is attained at one of them. That reproduces a
+/// per-tick walk only for a fixed floor: a peak-equity trailing drawdown can be
+/// breached by an interior print after an earlier spike raised its floor, and
+/// `in_time_order` puts the high first when both extremes share an instant,
+/// whatever the record order. Both are known gaps closed only by the sequencer
+/// observing every print in record order. A spike that opened and closed between two passes now spends
 /// drawdown budget, and a collapse that recovered before the pass now breaches,
 /// both of which they did at the venue being modelled.
 ///

@@ -619,6 +619,15 @@ classes.
   held at apply time, not at the instant, which is wrong within one pass
   today and blocks every late or early booking.
 
+- **Peak-equity trailing drawdown misses breaches between two passes.** The
+  sweep judges policy on `PriceExtremes` (one high and one low per span), but
+  the peak-equity floor moves with the running peak, so equity 100, 130, 110,
+  140 under a 15 allowance breaches at 110 while both extremes clear; and
+  `PriceSpan::in_time_order` puts the high first on a shared instant whatever
+  the record order, which can invent a breach. Shipped behaviour today. Closed
+  by the sequencer core observing every print in record order against
+  `Engine::valuation_snapshot` (ruling in `notes/RIDE-bound-design.md`).
+
 - **GTD expiry is judged on the sweeping hull's clock for every river.**
   `expire_orders` scopes Day expiry by symbol but tests every GTD order
   against the swept boat's `to_ns`, so a fast river's pass can expire an

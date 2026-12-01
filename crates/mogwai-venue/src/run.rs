@@ -190,9 +190,12 @@ impl Account {
             .is_frozen(self.account_id.as_str(), self.ledger)
     }
 
-    /// The boats this ledger rides, or `None` while it is frozen, from one
-    /// registry snapshot. See `ConnectionRegistry::awake_seats`.
-    pub(crate) fn awake_seats(&self) -> Option<Vec<crate::boatyard::BoatKey>> {
+    /// The boats this ledger rides with each ride's epoch, or `None` while it
+    /// is frozen, from one registry snapshot. See
+    /// `ConnectionRegistry::awake_seats`.
+    pub(crate) fn awake_seats(
+        &self,
+    ) -> Option<Vec<(crate::boatyard::BoatKey, crate::registry::RideEpoch)>> {
         self.registry
             .awake_seats(self.account_id.as_str(), self.ledger)
     }
