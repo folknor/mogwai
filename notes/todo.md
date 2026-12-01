@@ -956,6 +956,15 @@ classes.
 
 ## Tests and tooling
 
+- **The first gate after a manifest change fails its background script
+  checks.** Seen on the nautilus 0.69 pin bump: `rustdoc-links` and
+  `control-plane-shapes` run with `--locked` overlapped with the build, and
+  while clippy was refreshing `Cargo.lock` for the new pins they refused
+  with "cannot update the lock file". An immediate rerun was green. The
+  overlap is the point of the background checks, so the question is how
+  they meet a lock the same run is about to rewrite: start them after the
+  lock is resolved, or have brokkr resolve it before overlapping anything.
+
 - **`arrival_screen_layer1_reproduces_the_committed_12a_generated_blocks`
   is red under the gate.** Seed 1's shipped `EventMarkov { switch_rate: 0.1 }`
   projection refuses with `projected_child_inside_closed_halt_segment`, at
@@ -1017,6 +1026,13 @@ classes.
   mogwai's side is only adopting it once brokkr can enumerate it.
 
 ## Documentation
+
+- **AGENTS.md calls plain `brokkr check` sandbox-safe, and it is not.** The
+  `control-plane-shapes` script check boots a venue on loopback in every plain
+  dev check, and did before its move to the background stage. Either the
+  sentence narrows to the socket-backed adapter tests it was written about, or
+  the script check moves behind the gate. Owner wording, since it is the
+  contract file.
 
 - **`docs/havoc.md` does not say where a duplicated fill lands on a nautilus
   host.** The execution engine republishes every fill it declines on

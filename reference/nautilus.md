@@ -406,6 +406,28 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    `docs/havoc.md`. The periodic reconciliation passes after startup are
    unchanged: a failed collection there is a warning and the node keeps
    running.
+12. **What closes an unanswered command is the host's recovery policy.**
+   Verified at 0.69 by reading the live execution manager; no test here drives
+   it. Since 0.69 `submission_recovery_policy` defaults to `RetainUnresolved`:
+   a submit unanswered past `inflight_max_retries` stays `Submitted`, is
+   retained with an exhaustion diagnostic rather than rejected, and is no
+   longer queried per order; a modify or cancel that times out gets a command
+   refusal restoring the order's prior status. Under `ResolveLocally` the
+   manager instead attempts a local rejection of the submit and cancels the
+   pending order locally, both with reason `INFLIGHT_TIMEOUT`. The adapter does not choose the policy. When it
+   observes a transport failure - the enqueue failing, or the lifecycle
+   reporting a command undelivered - it synthesizes the answer itself: a
+   rejection for a submit, a refusal naming the command for a modify or
+   cancel. A frame written to the socket and then lost before the venue
+   processed it is not observed, so under the default such a submit stays
+   retained until venue evidence arrives. Since 0.69 the periodic open-order
+   check also asks `generate_order_status_report` for an order it cannot
+   find, once `open_check_missing_retries` is reached. That generator returns
+   `None` only when the venue's reply holds no row with the requested
+   identity; a reply naming another order, two matches, a contradicting
+   identifier, a wrong instrument or an unrepresentable row is an error,
+   which leaves the host's coverage incomplete rather than letting a
+   full-history check resolve the order as missing.
 
 ## The live inbound channel is closed
 

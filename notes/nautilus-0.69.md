@@ -2,51 +2,11 @@
 
 Work items from the 2026-12-01 scout pass over `research/nautilus_trader`,
 0.68 at `da6b57a` (Python 2.0.0rc9) to 0.69 at `09d9233` (2.0.0rc10), plus
-the rc10 GitHub release notes. Everything below was found by reading; nothing
-has been built against 0.69 yet. Delete each item when it lands, and delete
-the file when it is empty.
-
-## The bump
-
-1. **Bump the pins.** The five runtime crates in `mogwai-adapter/Cargo.toml`
-   plus the `nautilus-portfolio` dev-dependency (used only by the
-   reconciliation tests, easy to miss) go to 0.69.0, then refresh
-   `Cargo.lock`. No symbol the adapter imports or calls was renamed, moved,
-   removed, re-gated or changed signature, so this should be a version
-   change only. Upstream MSRV is 1.100.0, which the workspace already
-   declares; upstream pins `jiff` 0.2.46, matching ours, so the jiff 1.0
-   hold stays right.
-
-2. **Run `brokkr check --gate` on the bump.** The plain check cannot see the
-   socket suites, and two upstream changes land exactly there: duplicate
-   fill detection moved to a per-trade-id index (`fill_record`) inside a
-   split-up `OrderAny::apply`, and the recovery default changed (item 3).
+the rc10 GitHub release notes. The pins are at 0.69 and the gate is green on
+them; items keep their original numbers. Delete each item when it lands, and
+delete the file when it is empty.
 
 ## Behaviour changes to absorb
-
-3. **`submission_recovery_policy` now defaults to `RetainUnresolved`.** In
-   0.68 an order stuck in `PendingCancel` or `PendingUpdate` past
-   `inflight_max_retries` was cancelled locally with `INFLIGHT_TIMEOUT`, and
-   one stuck in `Submitted` was rejected locally. In 0.69 the pending ones
-   are restored to their prior status and the submitted one is retained.
-   On a default-configured host, a havoc run with dropped acks or a
-   blackout now leaves orders open where 0.68 closed them. Work: find any
-   havoc or reconciliation test, and any doc sentence, that relies on the
-   local cancel or reject; decide whether `docs/havoc.md` should state
-   which policy its outcomes assume. broadarrow meets this through their
-   own bump and may want a line from us.
-
-4. **Open-order checks now query missing orders.** Expect more `QueryOrder`
-   traffic into the adapter's venue-query path during periodic checks.
-   `open_check_missing_retries` now counts checks before a targeted query.
-   Confirm the query path tolerates the volume and that no havoc test
-   counts queries.
-
-5. **`LiveNode::start` now applies account events during execution
-   connect.** Under 0.68 only `run()` did, so `await_account_registered`
-   would have timed out after 5 s under `start()`. Nothing to change; worth
-   one sentence where the adapter documents its connect handshake, if it
-   names the entry point.
 
 6. **Venue order id reuse across a venue relaunch.** `Cache::add_order` now
    refuses a venue order id owned by another client order

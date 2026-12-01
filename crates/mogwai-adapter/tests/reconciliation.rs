@@ -516,10 +516,12 @@ async fn targeted_order_queries_refuse_a_wrong_venue_row() {
             None,
         ))
         .await
-        .expect("query completes");
+        .expect_err("a row for O-1 must not answer the singular query for O-404");
+    // An error, not None: absence would let a full-history open-order check
+    // resolve O-404 locally on evidence that answered a different question.
     assert!(
-        singular.is_none(),
-        "a row for O-1 must not answer the singular query for O-404"
+        singular.to_string().contains("answered with a row for O-1"),
+        "{singular:#}"
     );
 }
 

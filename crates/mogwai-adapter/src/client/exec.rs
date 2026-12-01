@@ -779,7 +779,7 @@ impl VenueQuery {
     ) -> anyhow::Result<OrderStatusSnapshot> {
         let target = client_order_id.clone();
         let request_id = UUID4::new().to_string();
-        let reply_rx = self.register_ws_query(
+        let (reply_rx, _slot) = self.register_ws_query(
             |pending, tx| drop(pending.orders.insert(request_id.clone(), tx)),
             |pending| drop(pending.orders.remove(&request_id)),
             ExecWsCommand::QueryOrders {
@@ -788,30 +788,40 @@ impl VenueQuery {
                 open_only,
             },
         )?;
-        let mut snapshot = self
-            .await_reply(reply_rx, &request_id, |pending, id| {
-                pending.orders.remove(id);
-            })
-            .await?;
+        let snapshot = self.await_reply(reply_rx, &request_id).await?;
         // The frontier rule applied to an answer: a targeted query resolves one
-        // order's in-flight state, so a row for any other order is discarded
-        // here rather than handed on as that order's truth. Central on purpose -
-        // `query_order` reads `orders.first()` and
-        // `generate_order_status_report` filters only by venue order id and
-        // instrument, so neither singular path re-checks the identity it asked
-        // for. The venue does filter correctly today; this is the adapter
-        // declining to rest a probe's correctness on the other end's filter.
+        // order's in-flight state, so a reply carrying a row for any other
+        // order, or more than one row, answered a different question and is
+        // refused outright. Discarding the stray row instead would turn an
+        // unusable answer into "the venue has no such order", which a host
+        // running full-history open-order checks resolves locally as missing;
+        // an error leaves its coverage incomplete and the order untouched. The
+        // venue does filter correctly today; this is the adapter declining to
+        // rest a probe's correctness on the other end's filter.
         if let Some(target) = target {
-            snapshot
+            if let Some(stray) = snapshot
                 .orders
-                .retain(|info| info.client_order_id == target);
+                .iter()
+                .find(|info| info.client_order_id != target)
+            {
+                anyhow::bail!(
+                    "targeted order query for {target} answered with a row for {}",
+                    stray.client_order_id
+                );
+            }
+            if snapshot.orders.len() > 1 {
+                anyhow::bail!(
+                    "targeted order query for {target} answered with {} rows",
+                    snapshot.orders.len()
+                );
+            }
         }
         Ok(snapshot)
     }
 
     async fn fill_history(&self, client_order_id: Option<String>) -> anyhow::Result<FillSnapshot> {
         let request_id = UUID4::new().to_string();
-        let reply_rx = self.register_ws_query(
+        let (reply_rx, _slot) = self.register_ws_query(
             |pending, tx| drop(pending.fills.insert(request_id.clone(), tx)),
             |pending| drop(pending.fills.remove(&request_id)),
             ExecWsCommand::QueryFills {
@@ -819,21 +829,21 @@ impl VenueQuery {
                 client_order_id,
             },
         )?;
-        self.await_reply(reply_rx, &request_id, |pending, id| {
-            pending.fills.remove(id);
-        })
-        .await
+        self.await_reply(reply_rx, &request_id).await
     }
 
     /// Register the waiter before sending the command, so a reply racing back
-    /// faster than this task resumes still finds its slot; unregister on a
-    /// send failure so a dead socket does not leak the entry.
-    fn register_ws_query<T>(
+    /// faster than this task resumes still finds its slot. The returned slot
+    /// owns the unregistration and is armed before the send, so every way the
+    /// query ends - a send failure, a timeout, a reply, or the awaiting future
+    /// dropped by a host deadline - removes the entry. The caller must hold
+    /// the slot for as long as it awaits the reply.
+    fn register_ws_query<T, F: FnOnce(&mut PendingQueries)>(
         &self,
         register: impl FnOnce(&mut PendingQueries, tokio::sync::oneshot::Sender<T>),
-        unregister: impl FnOnce(&mut PendingQueries),
+        unregister: F,
         cmd: ExecWsCommand,
-    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<T>> {
+    ) -> anyhow::Result<(tokio::sync::oneshot::Receiver<T>, WaiterSlot<F>)> {
         let tx = self
             .ws_cmd
             .as_ref()
@@ -843,22 +853,25 @@ impl VenueQuery {
             &mut lock_recover(&self.pending, "pending queries"),
             reply_tx,
         );
+        let slot = WaiterSlot {
+            pending: Arc::clone(&self.pending),
+            unregister: Some(unregister),
+        };
         if tx.send(cmd).is_err() {
-            unregister(&mut lock_recover(&self.pending, "pending queries"));
             anyhow::bail!("send execution websocket query command: channel closed");
         }
-        Ok(reply_rx)
+        Ok((reply_rx, slot))
     }
 
     /// Await the correlated reply, bounding the wait by the (havoc-scaled)
     /// request timeout - the same ceiling the remaining HTTP fetches get from
-    /// their client - and clean the pending slot up on timeout so a reply that
-    /// straggles in later is logged as unsolicited rather than leaking.
+    /// their client. The caller's `WaiterSlot` cleans the pending entry up, so
+    /// a reply that straggles in later is logged as unsolicited rather than
+    /// leaking.
     async fn await_reply<T>(
         &self,
         reply_rx: tokio::sync::oneshot::Receiver<T>,
         request_id: &str,
-        unregister: impl FnOnce(&mut PendingQueries, &str),
     ) -> anyhow::Result<T> {
         let timeout = std::time::Duration::from_secs(self.timeout_secs.max(1));
         match tokio::time::timeout(timeout, reply_rx).await {
@@ -867,10 +880,6 @@ impl VenueQuery {
             // pending map (client stopping), so fail fast.
             Ok(Err(_)) => anyhow::bail!("venue query abandoned: execution client stopped"),
             Err(_) => {
-                unregister(
-                    &mut lock_recover(&self.pending, "pending queries"),
-                    request_id,
-                );
                 anyhow::bail!(
                     "venue query {request_id} timed out after {}s (reply delayed or dropped)",
                     self.timeout_secs.max(1)
@@ -885,6 +894,72 @@ impl VenueQuery {
 struct PendingQueries {
     orders: HashMap<String, tokio::sync::oneshot::Sender<OrderStatusSnapshot>>,
     fills: HashMap<String, tokio::sync::oneshot::Sender<FillSnapshot>>,
+}
+
+/// One registered query waiter's unregistration, run on drop. Owned by the
+/// task awaiting the reply, so a host deadline that drops that future still
+/// removes the entry; removing one the reader already took on a reply is a
+/// no-op.
+struct WaiterSlot<F: FnOnce(&mut PendingQueries)> {
+    pending: Arc<Mutex<PendingQueries>>,
+    unregister: Option<F>,
+}
+
+impl<F: FnOnce(&mut PendingQueries)> Drop for WaiterSlot<F> {
+    fn drop(&mut self) {
+        if let Some(unregister) = self.unregister.take() {
+            unregister(&mut lock_recover(&self.pending, "pending queries"));
+        }
+    }
+}
+
+/// Picks the one row a singular order query asked for, or proves there is
+/// none. `Ok(None)` is reserved for a reply that genuinely holds no row with
+/// the requested identity, because a host running full-history open-order
+/// checks resolves that answer locally as a missing order. A row that matches
+/// one requested identifier and contradicts another, a second match, or a
+/// match on the wrong instrument is unusable evidence and errs, which leaves
+/// the host's coverage incomplete rather than resolving anything. Existence is
+/// decided by order identity before the instrument is checked, so an
+/// instrument conflict cannot pass for absence.
+fn select_order_row<'a>(
+    rows: &'a [OrderStatusInfo],
+    client_order_id: Option<&str>,
+    venue_order_id: Option<&str>,
+    instrument_id: Option<InstrumentId>,
+) -> anyhow::Result<Option<&'a OrderStatusInfo>> {
+    if client_order_id.is_none() && venue_order_id.is_none() {
+        anyhow::bail!("singular order query names neither a client nor a venue order id");
+    }
+    let mut found: Option<&OrderStatusInfo> = None;
+    for info in rows {
+        let client_match = client_order_id.map(|id| info.client_order_id == id);
+        let venue_match = venue_order_id.map(|id| info.venue_order_id == id);
+        if client_match != Some(true) && venue_match != Some(true) {
+            continue;
+        }
+        if client_match == Some(false) || venue_match == Some(false) {
+            anyhow::bail!(
+                "order row {} / {} contradicts the requested identity",
+                info.client_order_id,
+                info.venue_order_id
+            );
+        }
+        if found.replace(info).is_some() {
+            anyhow::bail!("more than one order row matches the requested identity");
+        }
+    }
+    if let (Some(info), Some(instrument_id)) = (found, instrument_id)
+        && (instrument_id.venue != *MOGWAI_VENUE
+            || symbol_from_instrument(instrument_id) != info.symbol)
+    {
+        anyhow::bail!(
+            "order row {} is on {}, not the requested {instrument_id}",
+            info.client_order_id,
+            info.symbol
+        );
+    }
+    Ok(found)
 }
 
 /// Converts one venue-truth `QueryOrders` row into the nautilus report,
@@ -1350,6 +1425,9 @@ impl ExecutionClient for MogwaiExecutionClient {
         // connect() returns and the first order is worked. So we block on
         // await_account_registered (mirroring every canonical adapter's
         // await_account_registered) until the cache row is proven present.
+        // The wait depends on the host applying account events while connect
+        // is still pending; since 0.69 LiveNode does so under both start() and
+        // run(), which share one exec-connect path.
         //
         // This pull bypasses the HavocFilter that WS-pushed AccountState frames
         // pass through, by design: the snapshot is a point-in-time query, not a
@@ -1718,33 +1796,41 @@ impl ExecutionClient for MogwaiExecutionClient {
         // path most able to outlive its client.
         let ctx = self.exec_context();
         let client_order_id = cmd.client_order_id.to_string();
+        let venue_order_id = cmd.venue_order_id.map(|id| id.to_string());
+        let instrument_id = cmd.instrument_id;
         track_task(
             &self.task_handles,
             get_runtime().spawn(async move {
-                match query
+                let found = query
                     .order_status(Some(client_order_id.clone()), false)
                     .await
-                {
-                    Ok(snapshot) => {
+                    .and_then(|snapshot| {
                         let ts_init = now_unix_nanos(ctx.sim);
-                        let report = snapshot.orders.first().and_then(|info| {
+                        let row = select_order_row(
+                            &snapshot.orders,
+                            Some(&client_order_id),
+                            venue_order_id.as_deref(),
+                            Some(instrument_id),
+                        )?;
+                        row.map(|info| {
                             order_status_report_from_info(
                                 info,
                                 &ctx.instruments,
                                 ctx.account_id,
                                 ts_init,
                             )
-                        });
-                        match report {
-                            Some(report) => {
-                                ctx.emit(|e| e.send_order_status_report(report));
-                            }
-                            None => tracing::warn!(
-                                order = %client_order_id,
-                                "query_order: venue has no record of this order"
-                            ),
-                        }
+                            .context("order row cannot be represented as a report")
+                        })
+                        .transpose()
+                    });
+                match found {
+                    Ok(Some(report)) => {
+                        ctx.emit(|e| e.send_order_status_report(report));
                     }
+                    Ok(None) => tracing::warn!(
+                        order = %client_order_id,
+                        "query_order: venue has no record of this order"
+                    ),
                     Err(err) => tracing::warn!(
                         order = %client_order_id,
                         error = %err,
@@ -1804,38 +1890,39 @@ impl ExecutionClient for MogwaiExecutionClient {
         Ok(reports)
     }
 
-    /// The singular twin, backing the execution manager's in-flight re-query
-    /// (`QueryOrder` probes past the inflight threshold) - previously the
-    /// trait's log-and-`None` default, which left mogwai unable to resolve an
-    /// in-flight order and forced the consumer's local `INFLIGHT_TIMEOUT`
-    /// reject. Same venue-truth source as the plural generator.
+    /// The singular twin, backing the live node's targeted order-status
+    /// lookups (since 0.69 the periodic open-order check queries an order it
+    /// cannot find here once `open_check_missing_retries` is reached). The
+    /// trait's log-and-`None` default would hand the host no venue evidence,
+    /// leaving the order to its own recovery policy. Same venue-truth source
+    /// as the plural generator. `Ok(None)` means the venue holds no row with
+    /// the requested identity and nothing else: see `select_order_row`.
     async fn generate_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let target = cmd.client_order_id.map(|id| id.to_string());
-        let snapshot = self.venue_query().order_status(target, false).await?;
+        let venue_order_id = cmd.venue_order_id.map(|id| id.to_string());
+        if target.is_none() && venue_order_id.is_none() {
+            anyhow::bail!("singular order query names neither a client nor a venue order id");
+        }
+        let snapshot = self
+            .venue_query()
+            .order_status(target.clone(), false)
+            .await?;
         let ts_init = now_unix_nanos(self.sim);
-        let report = snapshot
-            .orders
-            .iter()
-            .filter(|info| {
-                cmd.venue_order_id
-                    .is_none_or(|id| info.venue_order_id == id.as_str())
-            })
-            .filter(|info| {
-                cmd.instrument_id
-                    .is_none_or(|id| symbol_from_instrument(id) == info.symbol)
-            })
-            .find_map(|info| {
-                order_status_report_from_info(
-                    info,
-                    &self.instruments,
-                    self.core.account_id,
-                    ts_init,
-                )
-            });
-        Ok(report)
+        let Some(info) = select_order_row(
+            &snapshot.orders,
+            target.as_deref(),
+            venue_order_id.as_deref(),
+            cmd.instrument_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        order_status_report_from_info(info, &self.instruments, self.core.account_id, ts_init)
+            .map(Some)
+            .context("order row cannot be represented as a report")
     }
 
     /// Fill reports from venue truth (see `generate_order_status_reports`):
@@ -4983,7 +5070,7 @@ mod tests {
         };
         let request_id = "Q-1".to_string();
 
-        let result = query.register_ws_query::<OrderStatusSnapshot>(
+        let result = query.register_ws_query::<OrderStatusSnapshot, _>(
             |pending, tx| drop(pending.orders.insert(request_id.clone(), tx)),
             |pending| drop(pending.orders.remove(&request_id)),
             ExecWsCommand::QueryOrders {
@@ -5000,8 +5087,106 @@ mod tests {
         );
     }
 
+    fn order_row(client: &str, venue: &str, symbol: &str) -> OrderStatusInfo {
+        OrderStatusInfo {
+            client_order_id: mogwai_protocol::ClientOrderId::from(client),
+            venue_order_id: mogwai_protocol::VenueOrderId::from(venue),
+            symbol: Symbol::from(symbol),
+            position_id: None,
+            side: mogwai_protocol::Side::Buy,
+            order_type: mogwai_protocol::OrderType::Limit,
+            time_in_force: mogwai_protocol::TimeInForce::Gtc,
+            status: mogwai_protocol::WireOrderStatus::Accepted,
+            quantity: Decimal::ONE,
+            filled_qty: Decimal::ZERO,
+            price: Some(Decimal::from(100)),
+            trigger_price: None,
+            ts_triggered: None,
+            trail_offset: None,
+            limit_offset: None,
+            activation_price: None,
+            reduce_only: false,
+            post_only: false,
+            ts_accepted: 1,
+            ts_last: 1,
+        }
+    }
+
+    /// A host deadline drops the awaiting future before the adapter's own
+    /// timeout fires; the waiter it registered must go with it rather than
+    /// stay resident until teardown.
     #[tokio::test]
-    async fn a_targeted_query_discards_a_row_for_another_order() {
+    async fn a_dropped_query_future_unregisters_its_waiter() {
+        let (ws_tx, mut ws_rx) = unbounded_channel();
+        let pending = Arc::new(Mutex::new(PendingQueries::default()));
+        let query = VenueQuery {
+            ws_cmd: Some(ws_tx),
+            pending: Arc::clone(&pending),
+            timeout_secs: 60,
+        };
+        let mut fut = Box::pin(query.order_status(Some("O-1".to_owned()), false));
+        assert!(
+            futures_util::poll!(fut.as_mut()).is_pending(),
+            "the query waits for its reply"
+        );
+        let ExecWsCommand::QueryOrders { request_id, .. } =
+            ws_rx.try_recv().expect("the query is dispatched")
+        else {
+            panic!("order_status dispatched the wrong command kind")
+        };
+        assert!(
+            lock_recover(&pending, "pending queries")
+                .orders
+                .contains_key(&request_id),
+            "the waiter is registered while the query is pending"
+        );
+        drop(fut);
+        assert!(
+            !lock_recover(&pending, "pending queries")
+                .orders
+                .contains_key(&request_id),
+            "dropping the awaiting future must remove its waiter"
+        );
+    }
+
+    #[test]
+    fn a_singular_row_is_selected_by_identity_before_instrument() {
+        let instrument = InstrumentId::from("BTCUSDT.MOGWAI");
+        let rows = [order_row("O-1", "V-1", "BTCUSDT")];
+        let found = select_order_row(&rows, Some("O-1"), Some("V-1"), Some(instrument))
+            .expect("a consistent row is usable");
+        assert_eq!(found.map(|info| info.venue_order_id.as_ref()), Some("V-1"));
+
+        assert!(
+            select_order_row(&rows, None, Some("V-9"), Some(instrument))
+                .expect("an absent venue id is a clean answer")
+                .is_none(),
+            "a venue order id the reply does not hold is absence"
+        );
+        let err = select_order_row(
+            &rows,
+            None,
+            Some("V-1"),
+            Some(InstrumentId::from("ETHUSDT.MOGWAI")),
+        )
+        .expect_err("the order exists on another instrument");
+        assert!(err.to_string().contains("not the requested"), "{err}");
+        let err = select_order_row(&rows, Some("O-1"), Some("V-2"), None)
+            .expect_err("the row contradicts the requested venue id");
+        assert!(err.to_string().contains("contradicts"), "{err}");
+        let twice = [
+            order_row("O-1", "V-1", "BTCUSDT"),
+            order_row("O-2", "V-1", "BTCUSDT"),
+        ];
+        let err = select_order_row(&twice, None, Some("V-1"), None)
+            .expect_err("two rows for one venue id");
+        assert!(err.to_string().contains("more than one"), "{err}");
+        let err = select_order_row(&rows, None, None, None).expect_err("no target");
+        assert!(err.to_string().contains("neither"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_targeted_query_refuses_a_row_for_another_order() {
         let (ws_tx, mut ws_rx) = unbounded_channel();
         let pending = Arc::new(Mutex::new(PendingQueries::default()));
         let query = VenueQuery {
@@ -5025,39 +5210,18 @@ mod tests {
         reply
             .send(OrderStatusSnapshot {
                 request_id,
-                orders: vec![OrderStatusInfo {
-                    client_order_id: mogwai_protocol::ClientOrderId::from("O-OTHER"),
-                    venue_order_id: mogwai_protocol::VenueOrderId::from("V-1"),
-                    symbol: Symbol::from("BTCUSDT"),
-                    position_id: None,
-                    side: mogwai_protocol::Side::Buy,
-                    order_type: mogwai_protocol::OrderType::Limit,
-                    time_in_force: mogwai_protocol::TimeInForce::Gtc,
-                    status: mogwai_protocol::WireOrderStatus::Accepted,
-                    quantity: Decimal::ONE,
-                    filled_qty: Decimal::ZERO,
-                    price: Some(Decimal::from(100)),
-                    trigger_price: None,
-                    ts_triggered: None,
-                    trail_offset: None,
-                    limit_offset: None,
-                    activation_price: None,
-                    reduce_only: false,
-                    post_only: false,
-                    ts_accepted: 1,
-                    ts_last: 1,
-                }],
+                orders: vec![order_row("O-OTHER", "V-1", "BTCUSDT")],
                 ts_event: 1,
             })
             .expect("the query task still owns the receiver");
 
-        let snapshot = task
+        let err = task
             .await
             .expect("query task joins")
-            .expect("query succeeds");
+            .expect_err("a row for O-OTHER must not answer O-WANTED");
         assert!(
-            snapshot.orders.is_empty(),
-            "the targeted query must not return O-OTHER as O-WANTED"
+            err.to_string().contains("answered with a row for O-OTHER"),
+            "{err}"
         );
     }
 
