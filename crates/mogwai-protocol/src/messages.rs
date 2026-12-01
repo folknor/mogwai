@@ -148,6 +148,12 @@ pub struct HitBook {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub ts_ns: u64,
+    /// Where on the tape the print sat among the records one walk pulled: its
+    /// pull index in that walk. Two hits at one `ts_ns` apply in this order, so
+    /// the earlier print at an instant decides a race between two orders
+    /// rather than the order the scans happened to be listed in. Comparable
+    /// only between hits of the same walk; a synthesized hit carries zero.
+    pub seq: u64,
     pub px: Decimal,
     pub book: Option<HitBook>,
 }
@@ -195,6 +201,7 @@ impl Hit {
         let depth = Decimal::from(1_000_000_000_i64);
         Self {
             ts_ns,
+            seq: 0,
             px,
             book: Some(HitBook {
                 bid_px: px,

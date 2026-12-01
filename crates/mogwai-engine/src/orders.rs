@@ -649,6 +649,7 @@ impl Engine {
                 let pos = self.open.len() - 1;
                 let hit = Hit {
                     ts_ns: value.ts_ns,
+                    seq: 0,
                     px: value.last_px,
                     book: Some(HitBook {
                         bid_px: value.bid_px,
@@ -778,6 +779,7 @@ impl Engine {
                 // same shape of evidence.
                 let hit = Hit {
                     ts_ns: value.ts_ns,
+                    seq: 0,
                     px: value.last_px,
                     book: Some(HitBook {
                         bid_px: value.bid_px,
@@ -1179,7 +1181,9 @@ impl Engine {
     /// Runs on the identity clock; the sweeper calls `apply_scans_on_clock`
     /// with the swept boat's.
     pub fn apply_scans(&mut self, results: &[ScanResult], ts: u64) -> (Vec<VenueMessage>, usize) {
-        self.apply_scans_on_clock(results, ts, mogwai_protocol::SimClock::identity())
+        let (events, emitted, _) =
+            self.apply_scans_on_clock(results, ts, mogwai_protocol::SimClock::identity());
+        (events, emitted)
     }
 
     /// Cancel every resting order whose time-in-force has run out.
@@ -1190,31 +1194,43 @@ impl Engine {
     /// stop resting at the session boundary whether or not the tape came near
     /// it.
     ///
-    /// `closed_symbol` names an instrument whose session just closed, which the
-    /// caller detects by asking the calendar whether the span it swept crossed
-    /// from open to shut. A day order's expiry is that instant rather than
-    /// anything the consumer stated, and an instrument with no calendar never
-    /// supplies one - so a day order on a 24/7 symbol rests like a `Gtc`, which
-    /// is the honest answer: with no session to end there is no instant to
-    /// expire at, and inventing one (midnight UTC, say) would expire orders at a
-    /// time the market they trade has never heard of.
+    /// Scoped to `symbol`, the instrument of the ride whose clock `now_ns` was
+    /// read on, and to nothing else. A ledger rides several rivers at different
+    /// speeds, so one ride's now says nothing about another's: a fast ride's
+    /// pass used to expire a slow ride's good-till-date order before the slow
+    /// ride had walked the span in which that order could still fill, and the
+    /// slow ride's later pass then found an empty book and reported nothing
+    /// missing. An order on a symbol no ride is reading is not stranded here:
+    /// the sweep cancels unreadable orders and a return retires them.
+    ///
+    /// `closes` are the instants in the swept span at which `symbol`'s session
+    /// went from open to shut, enumerated by the calendar rather than inferred
+    /// from openness at the span's two ends, which missed a close followed by a
+    /// reopen inside one span. A day order expires at a close only if it was
+    /// accepted before it: an order placed after Friday's close must not die
+    /// for that close merely because the pass that books it ran late. An
+    /// instrument with no calendar supplies no closes - so a day order on a
+    /// 24/7 symbol rests like a `Gtc`, which is the honest answer: with no
+    /// session to end there is no instant to expire at, and inventing one
+    /// (midnight UTC, say) would expire orders at a time the market they trade
+    /// has never heard of.
     pub fn expire_orders(
         &mut self,
         now_ns: u64,
-        closed_symbol: Option<&str>,
+        symbol: &str,
+        closes: &[u64],
         ts: u64,
     ) -> Vec<VenueMessage> {
         let expired: Vec<String> = self
             .open
             .iter()
+            .filter(|order| order.submit.symbol.as_ref() == symbol)
             .filter(|order| match order.submit.time_in_force {
                 TimeInForce::Gtd => order
                     .submit
                     .expire_time
                     .is_some_and(|expire_at| now_ns >= expire_at),
-                TimeInForce::Day => {
-                    closed_symbol.is_some_and(|symbol| order.submit.symbol.as_ref() == symbol)
-                }
+                TimeInForce::Day => closes.iter().any(|close| order.ts_accepted < *close),
                 _ => false,
             })
             .map(|order| order.submit.client_order_id.clone())
@@ -1408,14 +1424,53 @@ impl Engine {
         results: &[ScanResult],
         ts: u64,
         sim: mogwai_protocol::SimClock,
-    ) -> (Vec<VenueMessage>, usize) {
+    ) -> (Vec<VenueMessage>, usize, bool) {
         self.event_sim = sim;
         if cfg!(debug_assertions) {
             self.reconcile_order_holds();
         }
         let mut out = Vec::new();
         let mut emitted = 0;
-        for result in results {
+        let mut cash_released = false;
+        // Hits apply in tape order, so a sale credit maturing between two hits
+        // is spendable by the later one and by no earlier one. Tape order is
+        // the record order inside an instant too, not just the timestamp: two
+        // one-cancels-the-other exits hit by different prints at one instant
+        // are decided by the earlier print, never by which scan was listed
+        // first. Orders hit by the very same print keep the order given, which
+        // is `pending_scans` order. Scan order is frontier order, which says
+        // nothing about where on the tape each hit landed. Results without a
+        // hit only move a frontier and touch no funds, so where they sort does
+        // not matter.
+        let mut order: Vec<&ScanResult> = results.iter().collect();
+        order.sort_by_key(|result| {
+            result
+                .hit
+                .as_ref()
+                .map_or((u64::MAX, u64::MAX), |hit| (hit.ts_ns, hit.seq))
+        });
+        for result in order {
+            // Credits due strictly before this hit settle before it reads
+            // buying power. A credit due at the hit's own instant does not: the
+            // coincident group commits hits first, then cash maturity, which
+            // the caller's release through its proven cut performs.
+            if let Some(hit) = result.hit.as_ref()
+                && hit.ts_ns > 0
+            {
+                cash_released |= self.release_settled_cash(hit.ts_ns - 1);
+            }
+            // A walk is shared by every scan on a river and reports one reached
+            // instant for all of them, which can sit below a scan that started
+            // later - the walk stopped on another scan's hit, or on its budget,
+            // before this scan's span began. Such a result proved nothing for
+            // this order, and taking its `scanned_to_ns` would move the frontier
+            // backwards over evidence the order already excluded, prints before
+            // its acceptance or its tranche among them. A result with a hit
+            // always lies past its own `from_ns`, so only the empty kind is
+            // dropped.
+            if result.hit.is_none() && result.scanned_to_ns <= result.from_ns {
+                continue;
+            }
             let Some(pos) = self.open.position(&result.client_order_id).filter(|pos| {
                 let order = &self.open[*pos];
                 order.revision == result.revision && order.scanned_ns == result.from_ns
@@ -1424,11 +1479,15 @@ impl Engine {
             };
             let resting = self.open[pos].resting;
             if let (Resting::Conditional { .. }, Some(hit)) = (resting, result.hit.as_ref()) {
-                // The frontier the trigger's product inherits is where the walk
-                // reached, never the pass instant: a drain budget that cut the
-                // span short must not hand a freshly live limit a span nothing
-                // looked at.
-                out.extend(self.on_trigger(pos, hit, ts, result.scanned_to_ns));
+                // The product resumes from the hit's own instant, exclusive, the
+                // same rule an activation's armed survivor and a command's new
+                // order follow: whatever is born at an instant is exposed only
+                // to evidence strictly after it. The triggering print itself is
+                // offered through `hit` already. The walk's reached instant
+                // would be wrong both ways: it sits below the hit, so the
+                // product would be offered prints that predate it, and the
+                // trigger print a second time.
+                out.extend(self.on_trigger(pos, hit, ts, hit.ts_ns));
                 emitted += 1;
                 continue;
             }
@@ -1613,7 +1672,7 @@ impl Engine {
         if cfg!(debug_assertions) {
             self.reconcile_order_holds();
         }
-        (out, emitted)
+        (out, emitted, cash_released)
     }
 
     /// Whether the venue has seen this order execute at all - the predicate a
@@ -1732,10 +1791,15 @@ impl Engine {
                         sibling.submit.quantity = new_total;
                         sibling.leaves_qty = new_leaves;
                         sibling.ts_last = ts;
-                        // A shrink is an amend the venue performed, so it
-                        // invalidates any walk planned against the old size for
-                        // the same reason a consumer's amend does.
-                        sibling.revision = sibling.revision.saturating_add(1);
+                        // No revision bump: a shrink moves neither the
+                        // sibling's predicate nor its frontier, so a hit the
+                        // same walk found for it is still a true hit, and the
+                        // swept-fill path sizes it from the live leaves, cap
+                        // and funds at apply. Dropping it would only defer it:
+                        // the frontier is unmoved, so the next walk finds the
+                        // same print again and applies it after everything a
+                        // later group committed at or past its instant.
+                        // A consumer amend is different, and still bumps.
                         VenueMessage::OrderUpdated {
                             client_order_id: sibling.submit.client_order_id.clone(),
                             venue_order_id: sibling.venue_order_id.clone(),
@@ -2116,10 +2180,10 @@ impl Engine {
     ///
     /// `hit` is a real print on the sweep path and the reading's own last print
     /// on the arrival path; `ts` is the application instant and is what every
-    /// emitted `ts_event` and `ts_triggered` carries. `frontier` is how far the
-    /// venue has evidence - the walk's reached instant on the sweep path, the
-    /// application instant on the arrival path - and is what a surviving order
-    /// resumes scanning from.
+    /// emitted `ts_event` and `ts_triggered` carries. `frontier` is the instant the
+    /// surviving order is born at and resumes scanning from, exclusive - the
+    /// hit's own instant on the sweep path, the application instant on the
+    /// arrival path.
     ///
     /// The account snapshot is deliberately not emitted here: the caller owns
     /// it, so one sweep pass takes one snapshot (which is what

@@ -68,3 +68,347 @@ return and revocation decide when authorization begins and ends.
    engine guard. If link 4 needs ride transitions themselves serialized with
    the engine, revocation takes the engine guard too, and the sweep and
    command checks become one rule.
+
+## Financial ordering ruling (spar 01a23157-53c7-7620-a9fc-d74eb4171244)
+
+Sequencing, not replay. Replay is rejected except as speculative work inside a
+batch nothing has published: settlement resets basis and can liquidate, a close
+expires and reaps, and replaying either changes fills and cancels already on the
+wire. Historical-quantity funding alone fixes funding only. An in-pass sort
+alone leaves commands overtaking. A barrier sequencer with commands waiting for
+the sweep was also rejected: an earlier command can commit after the barrier
+with an older timestamp, the walk creates orders (activation then trigger) the
+batch never tested, and waiting supplies no progress.
+
+The mechanism, agreed:
+
+- One sequencer per ledger owns mutation and publication order: the engine
+  guard holder running advance(ride, cut). Blocking work only produces
+  evidence; nothing awaits lane capacity under the guard; authority
+  (connection, ride) is revalidated at each commit boundary.
+- advance enumerates obligations from the ledger's own per-ride cursor, never
+  the shared boat `last_swept_ns`: funding, rollover, settlement, session
+  closes as open-to-shut transitions, good-till-date deadlines and the ride's
+  own cash maturities. It walks and applies hits in tape order to a fixpoint
+  through the cut (an activation or trigger re-walks its product from the hit
+  before anything later commits), with resumable proven-prefix progress that
+  can resume inside a timestamp.
+- A coincident group at one instant commits atomically with the cursor in this
+  order: hits at the instant, variation margin and basis reset, funding or
+  rollover, expiry and cash maturity, then engine maintenance, then account
+  policy. Settlement accounting is therefore split from the liquidation now
+  embedded in `settle_read` and in marking.
+- A failed or short read leaves the cursor at the proven prefix and records a
+  blocked state; an economically valid no-op (no standing mark) is distinct
+  from a failure, and an empty event vector certifies nothing.
+- A command pins its logical slot (ts) once under the sequencer, advances its
+  own ride to that slot first (catch-up commits even when the command is then
+  refused), is priced and validated for that exact slot, is sized for
+  admission against the post-catch-up book, and is refused retryable at the
+  slot when the ride is blocked. Queries are always served. Cancel and modify
+  resolve the target ride under the guard; cross-ride commands are refused
+  until routing lands.
+- Publication: state commit and the ledger-ordered enqueue happen together;
+  admission failure is a delivery gap. Resume and handoff snapshots join the
+  same rule.
+- Cross-ride: cash, margin and policy read committed ledger state, an
+  asynchronous account model whose verdicts depend on commit order, stated as
+  such. Daily policy resets need one policy clock, and the flatten lock is
+  separate from resettable risk state. A breach records the whole vector of
+  ride cutoffs (each ride's own clock at the breach) and debts before draining
+  any ride, advances each to its cutoff and flattens there; a second breach
+  during discharge merges; discharge is checked against the postcondition
+  (no residual orders or exposure); completion waits on discharge or a
+  terminal fault; a ride that cannot advance keeps its debt and the lock holds.
+- Trailing ratchets are cut-only until the evidence link feeds them into the
+  ordered walk.
+- Same-ride hit versus command without an obligation between them: a command
+  may overtake an earlier unapplied hit as venue latency; the wire stamp is the
+  mutation's effective time.
+
+## Landed in the financial ordering link (uncommitted at handoff)
+
+The closed write set for scheduled venue writes, which the sequencer's cursor
+needs from day one or a fast ride certifies a false prefix for a slow one:
+
+- `Engine::expire_orders` takes the swept ride's symbol and the enumerated
+  closes: good-till-date expiry only for that symbol on that ride's clock, and
+  Day expiry only at a close after the order's acceptance.
+- `SessionCalendar::close_instants` enumerates every open-to-shut transition
+  in a span (multi-week, adjacent and weekly-wrap windows close nothing); the
+  sweep uses it in place of endpoint openness.
+
+Not done here, deliberately: sale-credit maturity stays on any caller clock.
+Scoping it to the selling ride strands the proceeds forever when that ride
+departs and the ledger stays on another, so it waits for the departure cut,
+which must preserve the remaining duration and hand the deadline to a
+continuing settlement clock.
+
+## Links that follow, in order
+
+1. Sequencer core, single ride: per-ledger per-ride timestamp cursor,
+   fixpoint walk in tape order across instants (never inside one, per the
+   instant ruling), coincident group order with settlement split from
+   liquidation (the split is built; the sweep still composes it), blocked
+   state, command slot pinning and catch-up, ordered publication, and the
+   items the instant ruling lists as owed by the core. Regression cases owed: fills on both sides of a funding
+   instant, activation-then-trigger before an instant, a close followed by a
+   reopen with an old Day order hit after the close, a command racing prepared
+   sweep evidence, an incomplete read refusing a command retryably.
+2. Cross-ride fences: cancel and modify routing or refusal, the policy clock,
+   the breach cutoff vector and flatten debt, resume and handoff joining the
+   ordered publication. Regression case owed: a cross-river flatten whose
+   other ride owes funding before its cutoff.
+3. Then the original questions 2 to 5 above (attendance, evidence, discharge
+   cut, revocation), with credit maturity under the departure cut.
+
+## Sequencer core handback: cash maturity and the departure cut
+
+The sequencer core is still the next unbuilt link. This pass traced the
+cash write set and made no production or test changes. The per-ride order
+expiry and calendar close work from the financial ordering link remains
+in the tree.
+
+The ruling requires `advance(ride, cut)` to enumerate the ride's own cash
+maturities and settle them before sizing command admission. The plan also
+leaves cash maturity on any caller's clock until the departure cut. In
+`Account::apply_fill` an unsettled sale credit stores its currency, amount
+and simulated deadline, but no ride. `Engine::release_settled_cash` compares
+every such deadline to its caller's cutoff. The sweep calls it with the
+swept boat's time. That release immediately changes the free cash used by
+admission, even if the selling ride has yet to reach the deadline.
+
+For example, let a sale on a slow ride leave proceeds due at time 100.
+A fast ride can reach 120 while the selling ride is still at 90. Keeping
+the existing release in the sequencer makes the proceeds available to
+the fast ride's next command. Excluding cash from advance while leaving
+release on the sweep makes admission depend on whether a sweep happened
+first. Adding a ride tag and releasing only on that ride, without a
+departure cut, strands the proceeds when the selling ride departs while
+the ledger continues elsewhere. A symbol tag alone cannot identify the
+clock of the departed ride after replacement or return.
+
+Spar needs to settle the minimum departure and clock ownership machinery
+that moves into the core, or name a smaller first landing that makes no
+cash-inclusive prefix or command admission guarantee. For the former,
+settle where a credit takes its clock witness and which sequenced
+transition takes ownership of its remaining duration when that clock
+goes away. For the latter, specify the production entry points that can
+switch and the guarantees they can make while cash is still released by
+the sweep. The financial ordering ruling stands. The core and its five
+regression cases remain owed. Add a maturity witness with a fast ride
+past the slow ride's deadline, and a departure witness where the locked
+credit becomes spendable once on the continuing clock.
+
+## Cash maturity ruling (spar 01a23163-4168-73f1-b82e-e7b0921a09a1)
+
+This settles the handback above, and supersedes "the ride's own cash
+maturities" in the financial ordering ruling and the "credit maturity under
+the departure cut" item in the link plan. Neither fork as framed: cash is a
+ledger asset, not a ride obligation, and the cross-ride clause of the
+financial ordering ruling already makes the account model asynchronous.
+
+- An authorized ride reaching a credit's numeric deadline is sufficient to
+  release it. A fast ride past a slow seller's deadline releasing the credit
+  is a stated property of the asynchronous model, not a defect. No credit
+  carries a ride witness and no departure hand-off is owed: nothing strands,
+  because any continuing ride's clock releases it.
+- Cash release is a ledger mutation outside the ride cursor's certified
+  obligations, but ordered inside a walk: a credit due strictly before a hit
+  releases before that hit; one due at the hit's own instant releases in the
+  coincident group's expiry-and-cash phase, after the hits.
+- Release never passes the proven prefix: a walk stopped short, or a blocked
+  ride, releases nothing beyond what it proved.
+- Command catch-up (owed by the core) releases through the proven cut before
+  validation and admission, publishes a cash-only snapshot even when the
+  command is then refused, and a blocked command releases nothing past its
+  prefix.
+
+Built in this link (uncommitted): `apply_scans_on_clock` applies hits in tape
+order (stable on ties) and releases credits due strictly before each hit,
+reporting whether cash moved; the sweep's own release runs through the minimum
+reached instant of the pass's walks rather than the pass instant, and its
+cash-only snapshot covers releases made inside the scan loop. Witness:
+`a_scan_batch_releases_cash_only_strictly_before_each_hit`.
+
+Residue, owed by the sequencer core: a funds-check witness (a cash-sensitive
+triggered buy whose execution price exceeds its reservation, hits at 90 and 110
+around a credit at 100 placed in reverse scan order, plus a hit at 100 and a
+short walk); a pass whose walk returns nothing still releases through `to_ns`,
+as it still applies funding and expiry through it; swept sales still stamp
+their credit deadline from the pass time, not the hit time; the fixpoint hole
+(an activation creating a trigger the batch never tested) can still let a
+later prepared hit release cash first. The five original regression cases stay
+owed with the core.
+
+## Financial ordering handback (the input to the ruling above)
+
+The second link stopped at the choice of sequencing boundary. It traced the
+mutation paths below and made no production or test edits. Financial ordering
+is still the next link. The settled rulings above still stand.
+
+- `apply_engine_pass_on_clock` applies every scan result before settlement,
+  expiry and funding. A buy hit after a funding instant can be charged at that
+  instant. A Day order can take a hit after its session closed. The venue
+  currently infers a close by comparing openness at the span endpoints, so a
+  span that includes both a close and a reopen can miss the close entirely.
+- A sweep merge alone leaves the same ordering hole at command entry.
+  `process_order_cmd` samples the act time before reading the market and
+  acquiring the engine guard. It can acquire that guard before a sweep that
+  has already sampled an earlier cutoff. A later market command can therefore
+  fill against a book whose earlier funding or settlement is still in flight.
+  An amendment or cancellation can also invalidate an earlier hit before
+  `apply_scans_on_clock` checks the result's revision and frontier.
+- A scan may stop short of the requested cutoff. It reports where it reached,
+  and the venue still prepares scheduled events through the requested cutoff.
+  Any sequencer must use proven coverage before moving past an instant. It
+  also needs a tie rule for hits and scheduled events at the same instant.
+  `ScanResult` carries the hit time, but the engine currently stamps swept
+  fills with the pass time. The choice needs to specify both mutation time and
+  the timestamp published on the wire.
+- The engine guard serializes a whole ledger. The evidence is per boat, and
+  boat clocks can differ. `enforce_policy` calls `liquidate_all`, which cancels
+  and closes across symbols using the triggering pass's time. `Run::resume`
+  can retire positions on other rivers using the binding boat's time. A
+  sequencer local to the triggering boat cannot establish which events were
+  due on the other rivers before those writes.
+
+The decision to argue is whether the venue should make scheduled work and
+order actions share a sequencer, or reconstruct and replay ledger transitions.
+A sequencer needs to say who owns the per-ride cutoff, how a cross-river
+mutation obtains each affected clock's cutoff, and what happens to a command
+or flatten if a due read fails or a scan stops short. The current boat
+frontier is shared, advances before ledger apply and cannot serve as that
+proof. If a new witness needs attendance transitions and the return cut to
+exist first, decide which part of those later links must move forward.
+
+For replay, historical quantity can price a funding debit. Settlement also
+changes the position basis and can liquidate, while session close can expire
+an order and reap its linked orders. Replaying those transitions may change
+later fills and their outcomes, some of which have already been delivered.
+A replay design needs to say how it handles published outcomes and which
+state and evidence it retains. Choosing either design changes the authority
+boundary for ordinary writes, so this link leaves that choice for spar.
+
+Once that choice is made, the link still owes coverage for fills on both
+sides of an instant, a close followed by a reopen in one span, and a command
+racing prepared sweep evidence. The ordering contract also needs witnesses
+for an incomplete read and a cross-river flatten.
+
+## Instant ruling (spar 01a2316c-99ca-78d0-a4d4-f6d92b029877)
+
+This settles the handback below. Neither fork as framed (a resumable
+record-position walk, or a speculative group kept across slices): the
+distinction between the activating print and a later print at the same instant
+is one the venue does not make.
+
+- Birth rule. Any order state born at instant T - a command's acceptance, an
+  activation's armed trail, a trigger's product, a released child, a partial
+  fill's new tranche - is exposed only to evidence strictly after T. Commands
+  and activations already obeyed it; the sweep's trigger product resumed from
+  the walk's reached instant (below the hit, so it was offered pre-birth prints
+  and its own trigger print twice) and now resumes from the hit instant. The
+  arrival path keeps the command slot. So the scan set inside an instant is
+  fixed at its start, no fixpoint runs inside an instant, and the ride cursor
+  is a timestamp, never a record position.
+- Tape order inside an instant is record order. `Hit::seq` is the pull index
+  in its walk; apply sorts on `(ts, seq)`, and orders hit by the same print
+  keep `pending_scans` order (frontier, then acceptance, then venue sequence).
+  A timestamp-only sort let the leg listed first win a one-cancels-the-other
+  race its print lost.
+- The walk finishes the instant it is inside. Its budget is soft within an
+  instant and binding only at instant boundaries, so `reached_ns` always lands
+  on a complete instant and a re-read cannot stall on a fat one.
+  `INSTANT_RECORD_CAP` bounds the overshoot: an instant past it ends the walk
+  with `Walk::overfull_ns`, the frontier stops short of it and no hit at it is
+  reported. Re-walking meets it again, so the core must treat it as a blocked
+  ride, not a short read. A generated river holds at most a quote and a print
+  per instant.
+- A predicate-preserving venue mutation does not invalidate a hit. The
+  one-updates-the-other shrink no longer bumps revision: the sibling's hit
+  applies in the same batch, sized off live leaves, cap and funds. Under a
+  sequencer the dropped hit would have been re-found at T after group T
+  committed. Consumer amends still bump, and stay fenced by catch-up.
+- An empty result whose reach is at or below its own `from_ns` proved nothing
+  for its order and is dropped; before, it moved the frontier backwards over
+  pre-acceptance prints whenever a shared walk stopped below a later scan.
+
+Rejected: switching the current sweep to stop at the first hit instant now. It
+still applies settlement, marks, ratchets, expiry and funding through the pass
+cutoff and advances `last_swept_ns` there, so a walk that read less would let
+funding at 30 charge a position missing a hit at 20, or expire a Day order
+whose hit at 20 went unread. First-hit stopping lands with the core, which
+caps each walk at the next obligation and commits only the proven prefix.
+
+Owed by the core from this ruling: stop the walk at the end of the first
+instant carrying a hit (reached equals that instant, hits only there) once the
+caller respects the prefix; cap each walk at the next scheduled mutation; seed
+the walk with the standing quote at its restart point (today a restart has no
+book until the next quote, and a child print hit there cancels with no market
+data, which more restarts make more frequent); stamp swept mutations, child
+releases and tranche resets with the group instant rather than the pass time;
+treat `overfull_ns` and a faulted walk as blocked, discarding the unproved
+instant. Owed by the evidence link: ratchet evidence filtered by each trail's
+eligibility (a held child released already armed does not pass through the
+activation's ratchet skip), and the phase in which a ratchet takes effect,
+which under instant semantics is after T: an armed trail at 90 with prints 110
+then 95 at T scans both against 90.
+
+Replacement for the handback's same-instant witness, owed by the core: at T, a
+later print hits an order already eligible with the budget falling between the
+prints, the same print leaves a trail just activated at T armed, coincident
+funding sees the first order's fill, and a crossing at the next distinct
+instant fires the trail.
+
+## Sequencer core partial landing and handback: progress inside an instant
+
+The engine now exposes separate settlement accounting and maintenance phases.
+`book_settlement` realizes variation margin, resets basis and records the
+settlement book. `finish_settlement` runs maintenance and reports the resulting
+state. The existing one-call path composes the two, so the current sweep
+still has its existing ordering. The new engine witness holds the basis and
+cash after accounting, the position still open, and the subsequent liquidation
+against the book read at settlement. No tape generation changed.
+
+The core still needs a decision about where to keep an incomplete coincident
+group and how to resume its evidence. The financial ruling calls for both
+bounded, resumable work inside a timestamp and atomic commitment of that
+timestamp. The existing trigger API cannot supply that boundary:
+
+- `mogwai_data::scan_triggers` can return a hit whose time is greater than
+  `Walk::reached_ns`. It exits as soon as the original predicates all hit,
+  and can also exhaust the record budget in the middle of an instant.
+- `RiverSource` exposes time-based seeks, `Hit` names a timestamp and
+  `PendingScan::from_ns` is exclusive. An order created by an activation at
+  time T starts at T. Seeking after T skips every later record at T. Seeking
+  back to T loses the distinction between the activating print and the next
+  print, so it can replay evidence against a product that did not exist.
+- The tape contract allows multiple records at one instant. A generated
+  parent already shares an instant between its quote and first print, and
+  the compact record walk also supports rivers with multiple prints at one
+  instant. For example, a first print can activate a trailing buy, a later
+  print at the same instant can cross its trigger, and funding can be due at
+  that instant too. The completed group must charge the post-trigger position.
+  If a budget boundary falls between the prints, applying the first hit to the
+  live engine exposes a partial group to queries or a command. Dropping all
+  progress and retrying from the timestamp with the same budget can stall.
+
+Settle whether the core retains a pending record-position walk and complete
+instant evidence before touching the live engine, or retains a private
+speculative group across bounded slices and commits it only after proof.
+Specify the record boundary after the activating print, restart behavior on
+read failure, and when the pending group is discarded after authority changes
+or another ride commits. Retaining complete evidence first needs a memory
+bound and a rule for evidence generated by the walk. Retaining speculative
+state needs isolation from the live ledger and from committed cross-ride cash
+changes, as well as a way to preserve fill and divergence decisions. This is
+a choice about what a blocked command and an always-served query can observe,
+so this pass leaves it to spar.
+
+The next production link remains the single-ride sequencer. The per-ride
+cursor, command slot and catch-up, ordered enqueue, and the five integration
+regressions are owed, along with the cash-sensitive timing, no-scan,
+short-read and sale-stamp witnesses above. Add a same-instant witness with a
+budget cut between the activating print and the product's trigger, with
+funding coincident and no partial group observable. The existing expiry
+and interleaved cash-release work remains in the tree.

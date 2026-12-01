@@ -156,7 +156,50 @@ impl SessionCalendar {
 
     #[must_use]
     pub fn is_open(&self, clock_ns: u64) -> bool {
-        let minute = self.local_week_minute(clock_ns) as u32;
+        self.open_at_week_minute(self.local_week_minute(clock_ns) as u32)
+    }
+
+    /// Every instant in the half-open span `(from_ns, to_ns]` at which the
+    /// session goes from open to shut, in order.
+    ///
+    /// A close is the start of a shut minute whose predecessor was open, so two
+    /// adjacent windows - including the pair meeting across the weekly wrap -
+    /// keep the market continuously open and close nothing. Enumerated rather
+    /// than inferred from openness at the span's two ends, which misses a close
+    /// followed by a reopen inside one span and counts several closes as one.
+    #[must_use]
+    pub fn close_instants(&self, from_ns: u64, to_ns: u64) -> Vec<u64> {
+        if to_ns <= from_ns {
+            return Vec::new();
+        }
+        let first_minute = i128::from(from_ns / NS_PER_MINUTE + 1);
+        let last_minute = i128::from(to_ns / NS_PER_MINUTE);
+        let local_offset = i128::from(self.utc_offset_minutes) + UNIX_EPOCH_LOCAL_WEEK_MINUTE;
+        let mut result = Vec::new();
+        for local in 0..MINUTES_PER_WEEK {
+            let previous = (local - 1).rem_euclid(MINUTES_PER_WEEK);
+            if self.open_at_week_minute(local as u32) || !self.open_at_week_minute(previous as u32)
+            {
+                continue;
+            }
+            let residue = (local - local_offset).rem_euclid(MINUTES_PER_WEEK);
+            let mut utc_minute =
+                first_minute + (residue - first_minute).rem_euclid(MINUTES_PER_WEEK);
+            while utc_minute <= last_minute {
+                if let Ok(minute) = u64::try_from(utc_minute) {
+                    let instant = minute.saturating_mul(NS_PER_MINUTE);
+                    if instant > from_ns && instant <= to_ns {
+                        result.push(instant);
+                    }
+                }
+                utc_minute += MINUTES_PER_WEEK;
+            }
+        }
+        result.sort_unstable();
+        result
+    }
+
+    fn open_at_week_minute(&self, minute: u32) -> bool {
         self.open_windows.iter().any(|window| {
             if window.start_minute < window.end_minute {
                 (window.start_minute..window.end_minute).contains(&minute)
@@ -497,6 +540,57 @@ mod tests {
         };
         assert!(asia.contains_utc_minute_of_day(1_320));
         assert!(!asia.contains_utc_minute_of_day(1_020));
+    }
+
+    /// A span holding a close and the reopen after it, which openness at the
+    /// two ends reads as no close at all, and a span over several weeks, which
+    /// it reads as at most one.
+    #[test]
+    fn close_instants_finds_every_open_to_shut_transition() {
+        let day_ns = 86_400_000_000_000;
+        let asia = SessionCalendar {
+            utc_offset_minutes: 0,
+            open_windows: (0..7)
+                .map(|day| WeeklyWindow {
+                    start_minute: day * 1_440 + 1_200,
+                    end_minute: day * 1_440 + 1_380,
+                })
+                .collect(),
+            settlement_minute_of_day: None,
+            envelope: None,
+        };
+        asia.validate().unwrap();
+        // Local week minute 0 is the Unix epoch's Thursday shifted by four
+        // days, so a close at local minute 1_380 of each day is UTC 23:00.
+        let close = 1_380 * NS_PER_MINUTE;
+        let open_before = 1_300 * NS_PER_MINUTE;
+        let open_after = day_ns + 1_300 * NS_PER_MINUTE;
+        assert!(asia.is_open(open_before) && asia.is_open(open_after));
+        assert_eq!(asia.close_instants(open_before, open_after), vec![close]);
+        assert_eq!(asia.close_instants(open_before, close), vec![close]);
+        assert!(asia.close_instants(close, open_after).is_empty());
+        let closes = asia.close_instants(0, 21 * day_ns);
+        assert_eq!(closes.len(), 21);
+        assert!(closes.windows(2).all(|pair| pair[1] - pair[0] == day_ns));
+
+        // Windows meeting edge to edge, across the weekly wrap too, never shut.
+        let continuous = SessionCalendar {
+            utc_offset_minutes: 0,
+            open_windows: vec![
+                WeeklyWindow {
+                    start_minute: 0,
+                    end_minute: 5_000,
+                },
+                WeeklyWindow {
+                    start_minute: 5_000,
+                    end_minute: 0,
+                },
+            ],
+            settlement_minute_of_day: None,
+            envelope: None,
+        };
+        continuous.validate().unwrap();
+        assert!(continuous.close_instants(0, 30 * day_ns).is_empty());
     }
 
     #[test]

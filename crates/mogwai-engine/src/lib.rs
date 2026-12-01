@@ -2197,14 +2197,16 @@ impl Engine {
         marks: &[(Symbol, Decimal, Option<MarketReading>)],
         ts: u64,
     ) -> MarkOutcome {
+        let settled = self.book_settlement(marks);
+        self.finish_settlement(marks, ts, settled)
+    }
+
+    /// Book variation margin and reset basis, retaining the settlement book
+    /// for the maintenance phase. Returns whether a position was settled.
+    pub fn book_settlement(&mut self, marks: &[(Symbol, Decimal, Option<MarketReading>)]) -> bool {
         self.record_book_pairs(marks);
-        let marks: Vec<(Symbol, Decimal)> = marks
-            .iter()
-            .map(|(symbol, mark, _)| (Symbol::clone(symbol), *mark))
-            .collect();
-        let marks = &marks[..];
         let mut settled = false;
-        for (symbol, settle_px) in marks {
+        for (symbol, settle_px, _) in marks {
             let Some(def) = self.instruments.get(symbol) else {
                 continue;
             };
@@ -2261,8 +2263,23 @@ impl Engine {
             }
             settled = true;
         }
+        settled
+    }
+
+    /// Run maintenance and report the settlement instant after accounting.
+    /// The caller can book funding and expiry between the two phases.
+    pub fn finish_settlement(
+        &mut self,
+        marks: &[(Symbol, Decimal, Option<MarketReading>)],
+        ts: u64,
+        settled: bool,
+    ) -> MarkOutcome {
+        let marks: Vec<_> = marks
+            .iter()
+            .map(|(symbol, mark, _)| (Symbol::clone(symbol), *mark))
+            .collect();
         let mut events = Vec::new();
-        let originated_orders = self.apply_margin_breaches(marks, ts, &mut events);
+        let originated_orders = self.apply_margin_breaches(&marks, ts, &mut events);
         if settled || originated_orders > 0 {
             events.retain(|event| !matches!(event, VenueMessage::AccountState(_)));
             // Venue maintenance, settlement: reports unconditionally and
@@ -4053,9 +4070,11 @@ mod tests {
 
     #[test]
     fn a_triggered_stop_limit_rests_banded_and_does_not_fill_for_free() {
-        // The trigger pass covered `(from, reached]`, so the live limit resumes
-        // from exactly there - never from the pass instant, which on a
-        // budget-truncated walk would skip a span nothing looked at.
+        // The live limit is born at the trigger print's instant and resumes
+        // from exactly there, exclusive - never from the pass instant, which
+        // would skip a span nothing looked at, and never from the walk's
+        // reached instant, which sits below the hit and would offer the new
+        // limit prints that predate it.
         let mut e = banded(18);
         e.process_stamped(
             Command::SubmitOrder(stop_order(
@@ -4074,8 +4093,9 @@ mod tests {
                 from_ns: scan.from_ns,
                 revision: scan.revision,
                 hit: Some(Hit::flat(11, Decimal::from(95))),
-                // The walk ran out of budget at 11 even though the pass targeted 40.
-                scanned_to_ns: 11,
+                // A walk that returns on its hit reports the last instant it
+                // passed, below the hit, though the pass targeted 40.
+                scanned_to_ns: 8,
             }],
             40,
         );
@@ -4086,7 +4106,7 @@ mod tests {
         ));
         assert_eq!(
             e.open[0].scanned_ns, 11,
-            "the frontier is where the walk REACHED, not the pass instant"
+            "the frontier is the trigger print's instant, not the walk's reach or the pass"
         );
         let next = e.pending_scans().remove(0);
         assert_eq!(next.kind, ScanKind::FillThrough);
@@ -4863,6 +4883,33 @@ mod tests {
             liquidation_px(&outcome.events, "LQ-"),
             Decimal::from(19_990)
         );
+    }
+
+    #[test]
+    fn settlement_accounting_leaves_exposure_for_the_maintenance_phase() {
+        let mut engine = futures_engine(3000, MarginBreachAction::Liquidate);
+        fill_future(&mut engine, "F-1", Side::Buy, 1, 21_000);
+        let reading = book_at(20_000, 19_990, 20_010, 3);
+        let marks = [("MNQ".into(), Decimal::from(20_000), Some(reading))];
+
+        let settled = engine.book_settlement(&marks);
+        assert!(settled);
+        let booked = engine.account_snapshot(3);
+        assert_eq!(
+            booked.positions.len(),
+            1,
+            "accounting ran maintenance early"
+        );
+        assert_eq!(booked.positions[0].avg_px, Decimal::from(20_000));
+        assert_eq!(booked.balances[0].total, Decimal::from(1000));
+
+        let outcome = engine.finish_settlement(&marks, 3, settled);
+        assert_eq!(outcome.originated_orders, 1);
+        assert_eq!(
+            liquidation_px(&outcome.events, "LQ-"),
+            Decimal::from(19_990)
+        );
+        assert!(engine.account_snapshot(3).positions.is_empty());
     }
 
     #[test]
@@ -8466,6 +8513,41 @@ mod tests {
         );
     }
 
+    /// A scan batch settles cash at each hit's tape instant, not at the pass
+    /// instant: a credit due strictly before a hit is released ahead of it, one
+    /// due at the hit's own instant is left for the coincident group's cash
+    /// phase, which runs after the hits. The results name no open order, so
+    /// the release is all they can do - which isolates the cut.
+    #[test]
+    fn a_scan_batch_releases_cash_only_strictly_before_each_hit() {
+        let mut e = equity_engine(&Shares {
+            settlement_ns: 98,
+            ..Shares::default()
+        });
+        trade(&mut e, share_order("BUY", Side::Buy, 50), 1);
+        trade(&mut e, share_order("SELL", Side::Sell, 50), 2);
+        let stray = |ts: u64| ScanResult {
+            client_order_id: ClientOrderId::from("gone"),
+            from_ns: 0,
+            revision: 0,
+            hit: Some(Hit::flat(ts, Decimal::from(100))),
+            scanned_to_ns: ts,
+        };
+        let pass = 500;
+        let (_, _, released) = e.apply_scans_on_clock(&[stray(100)], pass, SimClock::identity());
+        assert!(
+            !released,
+            "a hit at the credit's own instant precedes its settlement"
+        );
+        assert_eq!(balance(&e.snapshot(3), "USD").locked, Decimal::from(5_000));
+        // Scan order puts the late hit last; the tape-order sort must not
+        // matter to the outcome here, only that the 101 hit releases.
+        let (_, _, released) =
+            e.apply_scans_on_clock(&[stray(101), stray(50)], pass, SimClock::identity());
+        assert!(released, "a hit one nanosecond later sees settled cash");
+        assert_eq!(balance(&e.snapshot(4), "USD").locked, Decimal::ZERO);
+    }
+
     // --- Rivers nobody is reading --------------------------------------------
 
     /// The gap this closes: a resting order on a river with no cursor cannot
@@ -10334,12 +10416,18 @@ mod tests {
         assert_eq!(e.open.len(), 1);
 
         assert!(
-            e.expire_orders(499, None, 499).is_empty(),
+            e.expire_orders(499, "BTCUSDT", &[], 499).is_empty(),
             "an order must not expire before its instant"
         );
         assert_eq!(e.open.len(), 1);
+        assert!(
+            e.expire_orders(10_000, "SOMETHING-ELSE", &[], 10_000)
+                .is_empty(),
+            "another ride's clock must not expire this order"
+        );
+        assert_eq!(e.open.len(), 1);
 
-        let out = e.expire_orders(500, None, 500);
+        let out = e.expire_orders(500, "BTCUSDT", &[], 500);
         assert!(
             out.iter()
                 .any(|event| matches!(event, VenueMessage::OrderExpired { .. })),
@@ -10384,15 +10472,19 @@ mod tests {
         );
 
         assert!(
-            e.expire_orders(1_000, None, 1_000).is_empty(),
+            e.expire_orders(1_000, "BTCUSDT", &[], 1_000).is_empty(),
             "no session closed, so nothing expires"
         );
         assert!(
-            e.expire_orders(1_000, Some("SOMETHING-ELSE"), 1_000)
+            e.expire_orders(1_000, "SOMETHING-ELSE", &[900], 1_000)
                 .is_empty(),
             "another instrument's close must not expire this order"
         );
-        let out = e.expire_orders(1_000, Some("BTCUSDT"), 1_000);
+        assert!(
+            e.expire_orders(1_000, "BTCUSDT", &[1], 1_000).is_empty(),
+            "a close at or before the order's acceptance does not govern it"
+        );
+        let out = e.expire_orders(1_000, "BTCUSDT", &[1, 900], 1_000);
         assert!(
             out.iter()
                 .any(|event| matches!(event, VenueMessage::OrderExpired { .. })),
@@ -11052,6 +11144,94 @@ mod tests {
             Decimal::from(10),
             "the incoming sibling belongs inside the group's maximum"
         );
+    }
+
+    /// A one-updates-the-other shrink moves neither the sibling's predicate nor
+    /// its frontier, so the sibling's own hit in the same batch still applies,
+    /// sized off the shrunk leaves. Dropping it only deferred it to a later
+    /// walk, which would apply it after everything committed past its instant.
+    #[test]
+    fn a_shrunk_ouo_sibling_keeps_its_hit_in_the_same_batch() {
+        let mut e = funded(1_000_000);
+        for (id, other, px) in [("U1", "U2", 90), ("U2", "U1", 80)] {
+            let mut leg = order_with(id, Side::Buy, "BTCUSDT", 10, Some(Decimal::from(px)));
+            leg.order_type = OrderType::Limit;
+            leg = linked(
+                leg,
+                link_of(mogwai_protocol::Contingency::Ouo, &[other], None),
+            );
+            rest_limit(&mut e, leg, 100, 1);
+        }
+        e.arm(Divergence::PartialFillNext {
+            client_order_id: "U1".into(),
+            fraction: Decimal::new(3, 1),
+        });
+        let mut results: Vec<ScanResult> = e
+            .pending_scans()
+            .iter()
+            .map(|scan| result(scan, true, 5))
+            .collect();
+        results.sort_by_key(|result| result.client_order_id.as_str() != "U1");
+        let (out, _) = e.apply_scans(&results, 5);
+        let fills: Vec<(&str, Decimal)> = out
+            .iter()
+            .filter_map(|event| match event {
+                VenueMessage::OrderFilled(fill) => {
+                    Some((fill.client_order_id.as_str(), fill.last_qty))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fills,
+            [("U1", Decimal::from(3)), ("U2", Decimal::from(7))],
+            "the shrunk sibling's hit was dropped: {out:?}"
+        );
+    }
+
+    /// Two one-cancels-the-other legs hit by different prints at one instant:
+    /// the earlier print decides the race, whatever order the scans were
+    /// listed in. Sorting on the timestamp alone kept the given order on the
+    /// tie, so the leg listed first won even though its print came second.
+    #[test]
+    fn an_instant_tie_between_linked_legs_goes_to_the_earlier_print() {
+        let mut e = funded(1_000_000);
+        for (id, other, px) in [("O1", "O2", 90), ("O2", "O1", 80)] {
+            let mut leg = order_with(id, Side::Buy, "BTCUSDT", 10, Some(Decimal::from(px)));
+            leg.order_type = OrderType::Limit;
+            leg = linked(
+                leg,
+                link_of(mogwai_protocol::Contingency::Oco, &[other], None),
+            );
+            rest_limit(&mut e, leg, 100, 1);
+        }
+        let scans = e.pending_scans();
+        let mut results: Vec<ScanResult> = scans
+            .iter()
+            .map(|scan| {
+                let mut result = result(scan, true, 5);
+                // O2's print is the earlier record at the instant.
+                let seq = if scan.client_order_id.as_str() == "O2" {
+                    1
+                } else {
+                    2
+                };
+                if let Some(hit) = result.hit.as_mut() {
+                    hit.seq = seq;
+                }
+                result
+            })
+            .collect();
+        results.sort_by_key(|result| result.client_order_id.as_str() != "O1");
+        let (out, _) = e.apply_scans(&results, 5);
+        let filled: Vec<&str> = out
+            .iter()
+            .filter_map(|event| match event {
+                VenueMessage::OrderFilled(fill) => Some(fill.client_order_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(filled, ["O2"], "the earlier print's leg fills: {out:?}");
     }
 
     /// A notional margin basis is what makes a leveraged account expressible:
@@ -13387,6 +13567,34 @@ mod tests {
         assert_eq!(e.open[0].leaves_qty, lot);
     }
 
+    /// A shared walk can stop below a scan that started later than the one it
+    /// stopped for. That empty result proved nothing for the later order, and
+    /// taking its reach would pull the frontier back over prints before the
+    /// order was accepted.
+    #[test]
+    fn an_empty_result_below_its_own_start_never_moves_the_frontier_back() {
+        let mut e = banded(42);
+        let resting = SubmitOrder {
+            order_type: OrderType::Limit,
+            ..order_decimal(
+                "late",
+                Side::Buy,
+                "BTCUSDT",
+                Decimal::ONE,
+                Some(Decimal::from(100)),
+            )
+        };
+        e.process_stamped(Command::SubmitOrder(resting), 10);
+        let scan = e.pending_scans().remove(0);
+        let revision = e.open[0].revision;
+        e.apply_scans(&[result(&scan, false, 4)], 12);
+        assert_eq!(
+            (e.open[0].scanned_ns, e.open[0].revision),
+            (10, revision),
+            "a walk that never reached the order's span moved it"
+        );
+    }
+
     /// The counterpart: a real execution opens a new tranche, which covers from
     /// `ts` by construction, so the frontier does jump forward there.
     #[test]
@@ -13472,7 +13680,7 @@ mod tests {
 
         let mut plain = banded(1);
         plain.process_stamped(Command::SubmitOrder(gtd()), 1);
-        let expired = plain.expire_orders(60, None, 60);
+        let expired = plain.expire_orders(60, "BTCUSDT", &[], 60);
         assert!(
             expired
                 .iter()
@@ -13489,7 +13697,7 @@ mod tests {
         let mut armed = banded(1);
         armed.process_stamped(Command::SubmitOrder(gtd()), 1);
         armed.arm(Divergence::DropNextAccountUpdate {});
-        let expired = armed.expire_orders(60, None, 60);
+        let expired = armed.expire_orders(60, "BTCUSDT", &[], 60);
         assert!(
             expired
                 .iter()

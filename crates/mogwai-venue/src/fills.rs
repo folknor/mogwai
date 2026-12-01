@@ -407,6 +407,15 @@ fn scan_triggers_with_budget(
             "fill scan stopped on a river fault"
         );
     }
+    if let Some(instant) = walk.overfull_ns {
+        tracing::warn!(
+            symbol = river.symbol(),
+            instant,
+            cap = mogwai_data::INSTANT_RECORD_CAP,
+            "fill scan met an instant with more records than it will finish; \
+             the frontier cannot pass it"
+        );
+    }
     // The walk read the river; only this side of the seam can resolve the
     // instrument. Stamping the ladder here is what turns the walk's unresolved
     // books into ones the engine may cross, and it is the same resolution the

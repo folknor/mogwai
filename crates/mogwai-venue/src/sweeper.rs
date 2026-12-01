@@ -362,18 +362,17 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     })
                     .cloned()
                     .collect();
-                // Whether this boat's river crossed a session close in the span
-                // just swept, which is what expires a Day order. Asked of the
-                // calendar rather than derived from a clock: the venue already
-                // knows when a session ends, and only an instrument that HAS a
-                // calendar has a day to end.
-                let session_closed = sweep
+                // The session closes this boat's river crossed in the span just
+                // swept, which is what expires a Day order. Enumerated by the
+                // calendar rather than inferred from openness at the two ends,
+                // which read a close followed by a reopen as no close at all.
+                // Only an instrument that has a calendar has a day to end.
+                let session_closes = sweep
                     .rivers
                     .resolve_profile(&symbol)
                     .ok()
                     .and_then(|profile| profile.calendar.clone())
-                    .filter(|calendar| calendar.is_open(last_swept_ns) && !calendar.is_open(to_ns))
-                    .map(|_| mogwai_protocol::Symbol::from(symbol.as_str()));
+                    .map_or_default(|calendar| calendar.close_instants(last_swept_ns, to_ns));
                 // Settlements belong to this boat's instrument, never to a
                 // funding index. `read_marks` fails the whole pass if any
                 // settlement instant is unpriceable, and an index can carry a
@@ -581,7 +580,8 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                         &extremes,
                         &funding,
                         to_ns,
-                        session_closed.as_deref(),
+                        &symbol_key,
+                        &session_closes,
                         boat.sim,
                     );
                     // The account's own rules, judged against the equity this
@@ -873,7 +873,10 @@ fn apply_engine_pass(
         // unit tests, which drive settlement and marking rather than the clock.
         &[],
         to_ns,
-        None,
+        // No ride and no session: these callers drive settlement and marking,
+        // and an empty symbol scopes expiry to no order at all.
+        "",
+        &[],
         mogwai_protocol::SimClock {
             sim_epoch_ns: 0,
             wall_anchor_ns: 0,
@@ -907,10 +910,12 @@ fn apply_engine_pass_on_clock(
     )],
     funding: &[mogwai_engine::FundingObservation],
     to_ns: u64,
-    session_closed: Option<&str>,
+    swept_symbol: &str,
+    session_closes: &[u64],
     sim: mogwai_protocol::SimClock,
 ) -> (Vec<VenueMessage>, usize, usize) {
-    let (mut events, emitted) = engine.apply_scans_on_clock(results, to_ns, sim);
+    let (mut events, emitted, scans_released_cash) =
+        engine.apply_scans_on_clock(results, to_ns, sim);
     let mut originated = 0;
     for (symbol, instant, px, reading) in settlement_marks {
         let settled = engine.settle_read(&[(symbol, px, reading)], instant);
@@ -920,13 +925,25 @@ fn apply_engine_pass_on_clock(
     // Sale proceeds whose settlement period has run. Before the mark, so the
     // pass's single snapshot reports the freed cash rather than reporting it one
     // pass late.
-    let settled_cash = engine.release_settled_cash(to_ns);
+    //
+    // Only through what the walk proved: a drain budget that stopped the walk
+    // short leaves hits between its reach and `to_ns` unseen, and a credit
+    // maturing there must not become buying power ahead of them. Cash is a
+    // ledger asset released on any authorized ride's clock (the asynchronous
+    // cross-ride model), so this cut bounds the ordering on this ride only.
+    let cash_cut = results
+        .iter()
+        .map(|result| result.scanned_to_ns)
+        .min()
+        .map_or(to_ns, |reached| reached.min(to_ns));
+    let settled_cash = engine.release_settled_cash(cash_cut) | scans_released_cash;
     let marked = engine.mark_over_read(marks, extremes, to_ns);
     // Time-driven expiry, which has nothing to do with triggers: a Gtd limit
     // nothing ever approached must still stop resting at its instant, and a Day
     // order must stop resting when its session closes whether or not the tape
-    // came near it.
-    events.extend(engine.expire_orders(to_ns, session_closed, to_ns));
+    // came near it. Only the swept ride's own orders: `to_ns` is that ride's
+    // clock and says nothing about another river this ledger rides.
+    events.extend(engine.expire_orders(to_ns, swept_symbol, session_closes, to_ns));
     // Funding is priced by the observations themselves - each instant carries
     // the standing mark the venue read at it - so its ordering against the
     // mark no longer decides a price; it stays after the mark so the pass's
@@ -2543,7 +2560,8 @@ mod tests {
                 index_mark: None,
             }],
             FUNDING,
-            None,
+            "BTCUSDT.P",
+            &[],
             mogwai_protocol::SimClock::identity(),
         );
         let delivered = events.iter().find_map(|event| match event {

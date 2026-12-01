@@ -151,7 +151,18 @@ pub struct Walk {
     /// The fault that ended the river mid-walk, if one did. `reached_ns` is
     /// then only what was proved before it.
     pub fault: Option<TickFault>,
+    /// The instant that held more than `INSTANT_RECORD_CAP` records, if one
+    /// ended the walk. `reached_ns` stops short of it and no hit at it is
+    /// reported. Re-walking hits the same instant again, so a caller that sees
+    /// this is blocked on its river rather than merely behind.
+    pub overfull_ns: Option<u64>,
 }
+
+/// The most records one instant may hold before a walk refuses to finish it.
+/// A generated river puts at most a quote and a print at one instant, so this
+/// is reached only by a hand-built or coarse river, and it exists so the
+/// finish-the-instant rule in `scan_triggers` has a bound rather than a hope.
+pub const INSTANT_RECORD_CAP: usize = 4096;
 
 /// One scan's predicate compiled onto the river's integer price scale, so a
 /// print is decided by one integer comparison that agrees exactly with the
@@ -225,6 +236,7 @@ pub fn scan_triggers(
             reached_ns: to_ns,
             drained: 0,
             fault: None,
+            overfull_ns: None,
         };
     };
     let compiled: Vec<Compiled> = scans
@@ -260,7 +272,16 @@ pub fn scan_triggers(
     let mut proved_past = false;
     let mut fault = None;
     let mut last_book: Option<QuoteRec> = None;
-    for _ in 0..budget {
+    let mut overfull_ns = None;
+    // The budget is soft at an instant and hard only between instants: once it
+    // is spent the walk still finishes the instant it is inside, so `reached_ns`
+    // always lands on a complete instant and a later walk never has to resume
+    // between two records sharing a timestamp. A walk that re-read an instant
+    // from its start under the same budget would otherwise stall on any
+    // instant fatter than the budget. `INSTANT_RECORD_CAP` bounds the overshoot:
+    // an instant that outgrows it is reported, not walked forever.
+    let mut pulled_at_instant = 0usize;
+    loop {
         let Some(record) = source.next_record() else {
             fault = source.fault();
             if fault.is_none() {
@@ -279,12 +300,24 @@ pub fn scan_triggers(
             proved_past = true;
             break;
         }
-        if let Some(previous) = last_ts
-            && record.ts() != previous
-        {
-            reached_ns = reached_ns.max(previous);
+        if last_ts != Some(record.ts()) {
+            if let Some(previous) = last_ts {
+                reached_ns = reached_ns.max(previous);
+            }
+            if drained > budget {
+                // The budget is spent and this record opens a new instant, so
+                // the previous one is complete and the walk stops on it. The
+                // record itself is left unevaluated: `reached_ns` excludes it.
+                break;
+            }
+            pulled_at_instant = 0;
         }
         last_ts = Some(record.ts());
+        pulled_at_instant += 1;
+        if pulled_at_instant > INSTANT_RECORD_CAP {
+            overfull_ns = Some(record.ts());
+            break;
+        }
         let trade = match record {
             Record::Quote(quote) => {
                 last_book = Some(quote);
@@ -314,6 +347,7 @@ pub fn scan_triggers(
                 // resolved profile before the engine sees the walk.
                 *hit = Some(Hit {
                     ts_ns: trade.ts,
+                    seq: drained as u64,
                     px: scale.price(trade.px),
                     book: last_book.map(|quote| {
                         let book = BookState::from_quote(scale, &quote);
@@ -333,6 +367,7 @@ pub fn scan_triggers(
                 reached_ns,
                 drained,
                 fault: None,
+                overfull_ns: None,
             };
         }
     }
@@ -340,17 +375,28 @@ pub fn scan_triggers(
         && fault.is_none()
         && let Some(last) = last_ts
     {
-        // The budget ran out mid-stream. Every instant strictly before the last
-        // one seen is drained - the river is time-ordered and was read
-        // contiguously - so the frontier can advance to just short of it. That
-        // instant itself may still carry events this walk never pulled.
+        // The walk stopped inside its last instant - a fault-free stop there is
+        // the instant cap, or a budget break that already claimed the previous
+        // instant. Every instant strictly before the last one seen is drained -
+        // the river is time-ordered and was read contiguously - so the frontier
+        // can advance to just short of it.
         reached_ns = reached_ns.max(last.saturating_sub(1));
+    }
+    if let Some(instant) = overfull_ns {
+        // A hit inside an instant the walk could not finish is a hit whose
+        // coincident prints were never read, so it is no evidence at all.
+        for hit in &mut hits {
+            if hit.as_ref().is_some_and(|hit| hit.ts_ns >= instant) {
+                *hit = None;
+            }
+        }
     }
     Walk {
         hits,
         reached_ns,
         drained,
         fault,
+        overfull_ns,
     }
 }
 
@@ -619,6 +665,7 @@ mod tests {
             walk.hits[0],
             Some(Hit {
                 ts_ns: 2,
+                seq: 2,
                 px: Decimal::from(101),
                 book: Some(HitBook::unresolved(
                     Decimal::from(100),
@@ -641,6 +688,7 @@ mod tests {
             walk.hits[0],
             Some(Hit {
                 ts_ns: 2,
+                seq: 3,
                 px: Decimal::from(105),
                 book: Some(HitBook::unresolved(
                     Decimal::from(100),
@@ -654,17 +702,52 @@ mod tests {
     }
 
     #[test]
-    fn a_frontier_is_only_claimed_once_the_walk_has_passed_it() {
+    fn a_spent_budget_finishes_the_instant_it_is_inside() {
         // The budget runs out between the quote and the print that shares its
-        // instant. Claiming `to_ns` here would advance the caller's exclusive
-        // frontier past a print it never read.
-        let mut source = river(vec![trade(1, 99), quote(2, 100, 101), trade(2, 105)]);
-        let walk = scan_triggers(&mut source, &[scan(Side::Sell, 103, 0)], 2, 2);
+        // instant. The walk finishes that instant rather than stopping inside
+        // it, so a later walk never has to resume between two records at one
+        // timestamp - and the print it would otherwise have left behind is the
+        // one that hits.
+        let mut source = river(vec![
+            trade(1, 99),
+            quote(2, 100, 101),
+            trade(2, 105),
+            trade(3, 99),
+        ]);
+        let walk = scan_triggers(&mut source, &[scan(Side::Sell, 103, 0)], 3, 2);
+        assert_eq!(walk.hits[0].as_ref().map(|hit| hit.ts_ns), Some(2));
+        assert_eq!(
+            (walk.reached_ns, walk.overfull_ns),
+            (1, None),
+            "the hit returned early, so the frontier is the last instant passed"
+        );
+        let mut source = river(vec![
+            trade(1, 99),
+            quote(2, 100, 101),
+            trade(2, 99),
+            trade(3, 99),
+        ]);
+        let walk = scan_triggers(&mut source, &[scan(Side::Sell, 103, 0)], 3, 2);
         assert!(walk.hits[0].is_none());
         assert_eq!(
-            walk.reached_ns, 1,
-            "a walk that stopped mid-instant claimed that instant"
+            (walk.reached_ns, walk.drained),
+            (2, 4),
+            "a walk past its budget stops on the first record of a new instant"
         );
+    }
+
+    #[test]
+    fn an_instant_past_the_record_cap_is_reported_and_yields_no_hit() {
+        let mut records = vec![trade(1, 99)];
+        records.extend((0..=INSTANT_RECORD_CAP).map(|_| trade(2, 105)));
+        // A second scan that never hits keeps the early return out of it.
+        let scans = [scan(Side::Sell, 103, 0), scan(Side::Buy, 1, 0)];
+        // The budget admits the instant's first record, so the walk is inside
+        // the fat instant when the budget runs out and must try to finish it.
+        let walk = scan_triggers(&mut river(records), &scans, 9, 2);
+        assert_eq!(walk.overfull_ns, Some(2));
+        assert!(walk.hits[0].is_none(), "a hit at an unfinished instant");
+        assert_eq!(walk.reached_ns, 1);
     }
 
     #[test]
@@ -826,6 +909,7 @@ mod tests {
             walk.hits[0],
             Some(Hit {
                 ts_ns: 1,
+                seq: 2,
                 px: Decimal::from(99),
                 book: Some(HitBook::unresolved(
                     Decimal::from(98),
@@ -839,6 +923,7 @@ mod tests {
             walk.hits[1],
             Some(Hit {
                 ts_ns: 2,
+                seq: 4,
                 px: Decimal::from(101),
                 book: Some(HitBook::unresolved(
                     Decimal::from(100),
@@ -894,13 +979,13 @@ mod tests {
     #[test]
     fn walk_with_a_spent_budget_reports_only_what_it_proved() {
         // Consuming the print at instant 1 does not establish that instant 1
-        // is finished - another event could share it - and the caller advances
-        // an exclusive frontier to this number, so claiming 1 here would let it
-        // step over anything else at that instant. Under-claiming costs a
-        // re-walk; over-claiming loses a fill permanently.
+        // is finished - another event could share it - so the walk pulls past
+        // its budget until a later instant proves it. That probe record is
+        // left unevaluated and the frontier stops on the instant it proved:
+        // claiming 2 would step over the rest of an instant never read.
         let mut source = river(vec![trade(1, 100), trade(2, 100)]);
         let walk = scan_triggers(&mut source, &[scan(Side::Buy, 99, 0)], 2, 1);
-        assert_eq!((walk.reached_ns, walk.drained), (0, 1));
+        assert_eq!((walk.reached_ns, walk.drained), (1, 2));
     }
     #[test]
     fn walk_pulls_exactly_one_event_past_the_boundary_to_prove_it() {
