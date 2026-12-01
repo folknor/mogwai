@@ -568,9 +568,20 @@ once - a margin cascade, a risk flatten, an off-river retirement - it sorts the
 positions by symbol and position id before minting, because the sequence number
 in the `LQ-` or `RISK-` id, the venue order ids behind them, the trade ids and
 the event order all follow from that order, and the positions themselves are
-held in a `HashMap`. Determinism per binary is a contract over everything the
+held in a `HashMap`. Determinism per binary covers the order of everything the
 same seed and config produce, and it is not satisfied by a set the run happened
-to iterate one way. A
+to iterate one way. It does not cover the identifier strings themselves: every
+ledger stamps a random namespace, drawn per ledger and independent of the seeds,
+after the sequence in each venue order id, trade id, venue position id and
+`LQ-` or `RISK-` id (`V-1-<namespace>`), so no two ledgers of one run and,
+with overwhelming probability, no two launches mint the same id. A host's
+nautilus cache outlives ledger resets, collections and venue relaunches, and
+it refuses a venue order id another client order owns and a trade id a
+retained position already holds. The namespace trails the sequence, so the
+sort above orders a ledger's venue-minted position ids the same way on every
+launch; a caller-supplied position id that itself begins `<symbol>-<n>-` can
+compare against the namespace and close in a different order on another
+launch. A
 resting order is one of two explicit states: a live limit or an untriggered
 conditional. Every resting limit
 carries a trigger price drawn once at submit from a seeded, volatility-scaled

@@ -666,6 +666,27 @@ pub struct Engine {
     fills: Vec<OrderFilled>,
     /// Armed divergences, consumed as their trigger fires.
     armed: VecDeque<Divergence>,
+    /// The ledger's identity namespace, stamped into every identifier this
+    /// engine mints for the host to keep: venue order ids, trade ids, venue
+    /// position ids and the liquidation client order ids. `None` for a
+    /// standalone engine, which mints the bare forms (`V-1`, `T-1`).
+    ///
+    /// The counters below are per ledger, so without a namespace two ledgers
+    /// mint the same `V-1`. A host's nautilus cache outlives every one of
+    /// them: a second account on the same venue, a ledger reset on reconnect
+    /// or a TTL collection, and a venue relaunch the adapter redials. Since
+    /// 0.69 `Cache::add_order` and `Cache::update_order` refuse a venue order
+    /// id another client order owns, and a recycled trade id is refused
+    /// against a retained position. The venue therefore gives every ledger a
+    /// random namespace, unique within its run by construction and across runs
+    /// with overwhelming probability. See `mogwai_venue`'s
+    /// `Run::ledger_namespace`.
+    ///
+    /// The namespace is constant for the ledger's life and the counters stay
+    /// local, so the relative order of this ledger's own ids - which the
+    /// position sorts in the liquidation paths read lexically - is the same
+    /// as without one and never depends on another account's traffic.
+    id_namespace: Option<String>,
     venue_order_seq: u64,
     trade_seq: u64,
     position_seq: u64,
@@ -1503,12 +1524,8 @@ impl Engine {
         liquidate.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
         let mut originated = 0;
         for (symbol, position_id, qty, mark) in liquidate {
-            self.liquidation_seq = self.liquidation_seq.saturating_add(1);
             let order = SubmitOrder {
-                client_order_id: format!(
-                    "{LIQUIDATION_ID_PREFIX}{}-{}",
-                    symbol, self.liquidation_seq
-                ),
+                client_order_id: self.next_liquidation_id(LIQUIDATION_ID_PREFIX, &symbol),
                 symbol,
                 position_id,
                 side: if qty > Decimal::ZERO {
@@ -1579,12 +1596,8 @@ impl Engine {
         positions.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
         let mut originated = 0;
         for (symbol, position_id, qty, mark) in positions {
-            self.liquidation_seq = self.liquidation_seq.saturating_add(1);
             let order = SubmitOrder {
-                client_order_id: format!(
-                    "{RISK_FLATTEN_ID_PREFIX}{}-{}",
-                    symbol, self.liquidation_seq
-                ),
+                client_order_id: self.next_liquidation_id(RISK_FLATTEN_ID_PREFIX, &symbol),
                 symbol,
                 position_id,
                 side: if qty > Decimal::ZERO {
@@ -1817,9 +1830,8 @@ impl Engine {
         mark: Decimal,
         ts: u64,
     ) -> Vec<VenueMessage> {
-        self.liquidation_seq = self.liquidation_seq.saturating_add(1);
         let order = SubmitOrder {
-            client_order_id: format!("{LIQUIDATION_ID_PREFIX}{}-{}", symbol, self.liquidation_seq),
+            client_order_id: self.next_liquidation_id(LIQUIDATION_ID_PREFIX, symbol),
             symbol: Symbol::clone(symbol),
             position_id,
             side: if qty > Decimal::ZERO {
@@ -2195,6 +2207,7 @@ impl Engine {
             closed: HashMap::new(),
             fills: Vec::new(),
             armed: VecDeque::new(),
+            id_namespace: None,
             venue_order_seq: 0,
             trade_seq: 0,
             position_seq: 0,
@@ -2219,15 +2232,69 @@ impl Engine {
         defs
     }
 
+    /// Stamp `namespace` into every identifier this ledger mints from now on.
+    ///
+    /// Called by the venue on a freshly built engine, before it has minted
+    /// anything; see the `id_namespace` field for why the venue owes it.
+    pub fn set_id_namespace(&mut self, namespace: String) {
+        self.id_namespace = Some(namespace);
+    }
+
+    /// Advance `seq` and render it under the ledger's namespace:
+    /// `<n>-<namespace>`, or bare `<n>` for a standalone engine.
+    ///
+    /// The namespace trails the sequence, and that is load-bearing. The
+    /// liquidation paths sort positions by their id string, and a ledger may
+    /// hold venue-minted position ids beside caller-supplied ones. With the
+    /// sequence first, a comparison is decided by the sequence digits or by
+    /// the symbol before them, exactly as for the bare form, so close order
+    /// stays the same on every launch; a random namespace in front of the
+    /// sequence would let the draw decide which leg closes first. The one
+    /// residue: a caller-supplied id that itself starts with `<symbol>-<n>-`
+    /// does reach the namespace in a comparison, so its close order against a
+    /// minted id can differ between launches. Closing that needs a close-order
+    /// key independent of the id string. `venue_order_sequence` reads the
+    /// sequence back as the first component.
+    ///
+    /// Exhaustion panics rather than saturating: a saturated counter mints the
+    /// same id twice, which is the very reuse the namespace exists to prevent.
+    fn mint(namespace: Option<&str>, seq: &mut u64) -> String {
+        *seq = seq
+            .checked_add(1)
+            .expect("a ledger exhausted its u64 identifier sequence");
+        match namespace {
+            Some(namespace) => format!("{seq}-{namespace}"),
+            None => seq.to_string(),
+        }
+    }
+
     /// Monotonic id source; the venue stamps real timestamps.
     fn next_venue_order_id(&mut self) -> String {
-        self.venue_order_seq = self.venue_order_seq.saturating_add(1);
-        format!("V-{}", self.venue_order_seq)
+        format!(
+            "V-{}",
+            Self::mint(self.id_namespace.as_deref(), &mut self.venue_order_seq)
+        )
     }
 
     fn next_trade_id(&mut self) -> String {
-        self.trade_seq = self.trade_seq.saturating_add(1);
-        format!("T-{}", self.trade_seq)
+        format!(
+            "T-{}",
+            Self::mint(self.id_namespace.as_deref(), &mut self.trade_seq)
+        )
+    }
+
+    pub(crate) fn next_position_id(&mut self, symbol: &str) -> String {
+        format!(
+            "{symbol}-{}",
+            Self::mint(self.id_namespace.as_deref(), &mut self.position_seq)
+        )
+    }
+
+    fn next_liquidation_id(&mut self, prefix: &str, symbol: &str) -> String {
+        format!(
+            "{prefix}{symbol}-{}",
+            Self::mint(self.id_namespace.as_deref(), &mut self.liquidation_seq)
+        )
     }
 
     /// Process one consumer message, emitting the resulting execution events.
@@ -2883,6 +2950,7 @@ fn open_order_status(order: &OpenOrder) -> OrderStatusInfo {
 
 fn venue_order_sequence(id: &str) -> u64 {
     id.strip_prefix("V-")
+        .and_then(|value| value.split('-').next())
         .and_then(|value| value.parse().ok())
         .unwrap_or(u64::MAX)
 }
@@ -12409,9 +12477,9 @@ mod tests {
     }
 
     #[test]
-    fn id_namespaces_advance_independently_and_saturate() {
+    fn id_namespaces_advance_independently_up_to_the_last_value() {
         let mut e = Engine::new();
-        e.venue_order_seq = u64::MAX;
+        e.venue_order_seq = u64::MAX - 1;
         let first = e.process_stamped(Command::SubmitOrder(order("ID-1", 1)), 1);
         let accepted = first.iter().find_map(|event| match event {
             VenueMessage::OrderAccepted { venue_order_id, .. } => Some(venue_order_id),
@@ -12437,6 +12505,59 @@ mod tests {
         assert_eq!(fill.venue_order_id, "V-1");
         assert_eq!(fill.trade_id, "T-1");
         assert_eq!(fill.position_id.as_deref(), Some("BTCUSDT-1"));
+    }
+
+    /// An exhausted sequence must not saturate into minting its last id a
+    /// second time: that is a reused venue order id, which a host's nautilus
+    /// cache refuses. It panics instead.
+    #[test]
+    #[should_panic(expected = "exhausted its u64 identifier sequence")]
+    fn an_exhausted_id_sequence_panics_rather_than_reusing_an_id() {
+        let mut e = Engine::new();
+        e.venue_order_seq = u64::MAX;
+        e.process_stamped(Command::SubmitOrder(order("ID-1", 1)), 1);
+    }
+
+    /// A namespaced ledger stamps its namespace into every host-kept id, and
+    /// the venue order sequence still parses out of the last component for
+    /// the scan tiebreak.
+    #[test]
+    fn a_namespaced_ledger_stamps_every_minted_id() {
+        let mut hedged = Engine::new();
+        hedged.set_oms_type(mogwai_protocol::OmsType::Hedging);
+        hedged.set_id_namespace("abc0".to_owned());
+        let events = hedged.process_stamped(Command::SubmitOrder(order("ID-2", 1)), 1);
+        let fill = events
+            .iter()
+            .find_map(|event| match event {
+                VenueMessage::OrderFilled(fill) => Some(fill),
+                _ => None,
+            })
+            .expect("hedging submit fills");
+        assert_eq!(fill.venue_order_id, "V-1-abc0");
+        assert_eq!(fill.trade_id, "T-1-abc0");
+        assert_eq!(fill.position_id.as_deref(), Some("BTCUSDT-1-abc0"));
+        assert_eq!(venue_order_sequence("V-17-abc0"), 17);
+        assert_eq!(venue_order_sequence("V-17"), 17);
+    }
+
+    /// The widest trade id a namespaced ledger can mint - the last sequence
+    /// value under the 13-character namespace the venue draws - fits
+    /// nautilus's 36-character `TradeId` cap, so no fill is refused for length.
+    #[test]
+    fn the_widest_namespaced_trade_id_fits_the_nautilus_cap() {
+        let mut e = Engine::new();
+        e.set_id_namespace("3w5e11264sgsf".to_owned());
+        e.trade_seq = u64::MAX - 1;
+        let events = e.process_stamped(Command::SubmitOrder(order("ID-1", 1)), 1);
+        let fill = events
+            .iter()
+            .find_map(|event| match event {
+                VenueMessage::OrderFilled(fill) => Some(fill),
+                _ => None,
+            })
+            .expect("the submit fills");
+        assert_eq!(fill.trade_id.len(), 36, "{}", fill.trade_id);
     }
 
     /// "Did anything move the ledger" means every event that does.

@@ -688,6 +688,30 @@ pub(crate) struct Run {
     /// which report terminal rows by design, would show every account's history
     /// to everyone.
     order_owners: Mutex<std::collections::HashMap<mogwai_protocol::VenueOrderId, String>>,
+    /// Every ledger identity namespace this run has issued; see
+    /// [`Run::ledger_namespace`]. One entry per ledger ever built, so it grows
+    /// with account churn the way `order_owners` does.
+    ledger_namespaces: Mutex<std::collections::HashSet<u64>>,
+}
+
+/// `value` in lowercase base36, left-padded with zeros to `width`. A `u64` is
+/// at most 13 base36 digits.
+fn base36(mut value: u64, width: usize) -> String {
+    let mut digits = Vec::new();
+    while value > 0 {
+        let digit = u8::try_from(value % 36).expect("a base36 digit fits a u8");
+        digits.push(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        });
+        value /= 36;
+    }
+    while digits.len() < width {
+        digits.push(b'0');
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("base36 digits are ascii")
 }
 
 impl Run {
@@ -750,7 +774,48 @@ impl Run {
             materialize_fault: Mutex::new(None),
             registry: crate::registry::ConnectionRegistry::new(),
             order_owners: Mutex::new(std::collections::HashMap::new()),
+            ledger_namespaces: Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// A fresh identity namespace for one ledger: 64 random bits, rendered as
+    /// 13 fixed-width base36 characters, never one this run has issued before.
+    ///
+    /// Every ledger the run keeps draws one - a reopened or collected
+    /// account's successor included. The throwaway preview ledger does not,
+    /// because it mints nothing.
+    /// Without this every ledger minted `V-1`, `T-1` and so on: two accounts
+    /// on one venue then overwrote each other's `order_owners` claims, so a
+    /// swept fill went to the wrong account and a query hid an account's own
+    /// rows, and a host whose nautilus cache outlived a ledger reset, a TTL
+    /// collection or a venue relaunch had the recycled ids refused by the
+    /// cache's venue order id ownership check and by its duplicate trade id
+    /// check on a retained position.
+    ///
+    /// Uniqueness within the run is strict, by the issued set. Across launches
+    /// it is probabilistic: the draw is random and independent of the seeds,
+    /// because a reproduction relaunch with the same seed is exactly the
+    /// relaunch a retained cache would meet, and strict uniqueness would need
+    /// durable state a fire-and-forget run does not keep.
+    ///
+    /// Width is what bounds the id length: nautilus caps a `TradeId` at 36
+    /// characters, and `T-`, a twenty-digit `u64` sequence, a dash and these
+    /// 13 characters are exactly 36, so no trade id this venue mints can be
+    /// refused for length.
+    ///
+    /// The ids are not tape: the fill draw keys on the client order id, so a
+    /// namespace moves no tape byte.
+    fn ledger_namespace(&self) -> String {
+        let mut issued = self
+            .ledger_namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let raw = rand::random::<u64>();
+            if issued.insert(raw) {
+                return base36(raw, 13);
+            }
+        }
     }
 
     /// An engine built from the account opening terms, for `account_id`,
@@ -769,10 +834,16 @@ impl Run {
     /// `balances` is a parameter rather than read from the opening terms
     /// because `open_account` is the consumer stating its own; the other two
     /// pass the configured opening balances.
+    ///
+    /// `namespace` is the ledger's identity namespace from
+    /// [`Run::ledger_namespace`] for a ledger the run keeps, and `None` for the
+    /// preview: it mints nothing, and drawing one would leave an entry in the
+    /// run's issued set for every read of an unopened account.
     fn engine_from_account_opening_terms(
         &self,
         account_id: &mogwai_protocol::AccountId,
         balances: std::collections::HashMap<String, Decimal>,
+        namespace: Option<String>,
     ) -> Engine {
         // The ledger starts empty of instruments. One becomes tradable when a
         // passenger binds a symbol or names it on an order, through
@@ -786,6 +857,9 @@ impl Run {
         });
         engine.set_oms_type(self.account_opening_terms.oms_type);
         engine.set_liquidation_band_ticks(self.account_opening_terms.fill_band_max_ticks);
+        if let Some(namespace) = namespace {
+            engine.set_id_namespace(namespace);
+        }
         engine
     }
 
@@ -808,6 +882,7 @@ impl Run {
         let mut engine = self.engine_from_account_opening_terms(
             account_id,
             self.account_opening_terms.opening_balances.clone(),
+            Some(self.ledger_namespace()),
         );
         // Opened with whatever the operator has armed - venue-wide, and against
         // this account by name before it existed - so this ledger is
@@ -901,6 +976,7 @@ impl Run {
         let engine = self.engine_from_account_opening_terms(
             account_id,
             self.account_opening_terms.opening_balances.clone(),
+            None,
         );
         let ledger = crate::risk::RiskLedger::new(
             mogwai_protocol::risk::AccountPolicy::default(),
@@ -1424,7 +1500,11 @@ impl Run {
             });
         }
         let opening = opening_equity(&balances, &policy);
-        let mut engine = self.engine_from_account_opening_terms(account_id, balances);
+        let mut engine = self.engine_from_account_opening_terms(
+            account_id,
+            balances,
+            Some(self.ledger_namespace()),
+        );
         // Under the `accounts` lock this call already holds, in the same lock
         // order `Run::arm` takes, so an arm racing this open lands in exactly
         // one of the two paths.
@@ -2976,6 +3056,97 @@ pub(crate) mod tests {
     /// length is the previous session's, and an absence assertion over a `/ws`
     /// drain would be satisfied for free by a truncated one. The frontier is
     /// the thing itself.
+    /// Submit one resting limit on `account`'s ledger and return the venue
+    /// order id it was accepted under, claimed for that account the way the
+    /// command dispatcher claims it.
+    async fn accept_resting(run: &Run, account: &mogwai_protocol::AccountId, cid: &str) -> String {
+        let account_state = run.account(account);
+        run.ensure_instrument(&account_state, "BTCUSDT")
+            .await
+            .expect("the boot river's own symbol resolves");
+        let events = account_state.engine.lock().await.process(
+            mogwai_protocol::Command::SubmitOrder(mogwai_protocol::SubmitOrder {
+                client_order_id: cid.into(),
+                symbol: Symbol::from("BTCUSDT"),
+                position_id: None,
+                side: mogwai_protocol::Side::Buy,
+                order_type: mogwai_protocol::OrderType::Limit,
+                quantity: Decimal::ONE,
+                price: Some(Decimal::ONE),
+                trigger_price: None,
+                trail_offset: None,
+                limit_offset: None,
+                activation_price: None,
+                reduce_only: false,
+                post_only: false,
+                time_in_force: mogwai_protocol::TimeInForce::Gtc,
+                expire_time: None,
+                link: None,
+            }),
+            5_000,
+        );
+        run.track_ownership(&events, account.as_str());
+        events
+            .iter()
+            .find_map(|event| match event {
+                mogwai_protocol::VenueMessage::OrderAccepted { venue_order_id, .. } => {
+                    Some(venue_order_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the limit was not accepted: {events:?}"))
+    }
+
+    /// Every ledger mints venue order ids under its own namespace, so no two
+    /// ledgers - two accounts on one run, an account's successor after a reset,
+    /// or the same account on a relaunched venue - ever mint the same id.
+    ///
+    /// With per-ledger bare counters both accounts below minted `V-1`, the
+    /// second claim overwrote the first in `order_owners`, and the first
+    /// account's swept fills and query rows were attributed to the second. A
+    /// host's nautilus cache refuses the reused id outright.
+    #[tokio::test]
+    async fn no_two_ledgers_mint_the_same_venue_order_id() {
+        let relaunched = run(1_000, 400, None);
+        let run = run(1_000, 400, None);
+        let alpha = mogwai_protocol::AccountId::parse("ALPHA-001").unwrap();
+        let beta = mogwai_protocol::AccountId::parse("BETA-001").unwrap();
+        let alpha_id = accept_resting(&run, &alpha, "A-1").await;
+        let beta_id = accept_resting(&run, &beta, "B-1").await;
+        assert_ne!(alpha_id, beta_id, "two accounts minted one venue order id");
+        assert_eq!(
+            run.order_owner(&alpha_id.as_str().into()).as_deref(),
+            Some("ALPHA-001"),
+            "the second account's claim took the first account's order"
+        );
+        assert_eq!(
+            run.order_owner(&beta_id.as_str().into()).as_deref(),
+            Some("BETA-001")
+        );
+
+        run.discard_account(alpha.as_str());
+        let successor_id = accept_resting(&run, &alpha, "A-2").await;
+        assert_ne!(
+            successor_id, alpha_id,
+            "a reset account's successor ledger re-minted its predecessor's id"
+        );
+
+        let relaunched_id = accept_resting(&relaunched, &alpha, "A-1").await;
+        assert_ne!(
+            relaunched_id, alpha_id,
+            "a relaunched venue re-minted the previous launch's id"
+        );
+    }
+
+    #[test]
+    fn base36_pads_and_renders() {
+        assert_eq!(base36(0, 1), "0");
+        assert_eq!(base36(35, 1), "z");
+        assert_eq!(base36(36, 1), "10");
+        assert_eq!(base36(u64::MAX, 13), "3w5e11264sgsf");
+        assert_eq!(base36(0, 13), "0000000000000");
+    }
+
     #[tokio::test]
     async fn an_eviction_reconnect_rebases_a_frontier_from_the_departed_cursor() {
         let run = run(1_000, 400, None);

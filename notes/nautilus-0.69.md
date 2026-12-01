@@ -6,22 +6,13 @@ the rc10 GitHub release notes. The pins are at 0.69 and the gate is green on
 them; items keep their original numbers. Delete each item when it lands, and
 delete the file when it is empty.
 
-## Behaviour changes to absorb
+## Decisions, sent to the spar by owner ruling
 
-6. **Venue order id reuse across a venue relaunch.** `Cache::add_order` now
-   refuses a venue order id owned by another client order
-   (`VenueOrderIdOwnershipError`); in 0.68 that check ran only in
-   `add_venue_order_id` and `refresh_order`. The engine numbers venue order
-   ids per process (`next_venue_order_id`, `V-1`, `V-2`, ...), so a host
-   whose cache outlives a venue relaunch, or is restored from a database,
-   could have a reused id refused. A durable venue that keeps running never
-   reuses one. Unconfirmed: decide whether the adapter can reach this
-   state, and if so whether venue order ids should carry a per-launch
-   component.
-
-## Owner decisions
-
-7. **Whether to set `balances_snapshot_complete`.** New in 0.69: an
+7. **Whether to set `balances_snapshot_complete`.** First establish whether
+   the venue can ever send a snapshot omitting a currency nautilus already
+   holds (a ledger reset on reconnect, a balance emptied to nothing); if it
+   cannot, the flag buys nothing and the item closes with a comment where
+   snapshots are built. New in 0.69: an
    `AccountState` whose `info` carries `BALANCES_SNAPSHOT_COMPLETE_INFO_KEY`
    set to true, and is not older than the last applied state, makes
    `BaseAccount::base_apply` zero every cached currency it omits. Setting
@@ -36,6 +27,13 @@ delete the file when it is empty.
    `ExecutionClientFactory`, default false, consulted by the live node
    before it creates clients. Read it against the adapter's design of
    reporting undelivered commands as rejected, then rule.
+
+## Residue
+
+19. **Restamp rules 9 and 11 of `reference/nautilus.md`.** Both still read
+    "Verified at 0.68". The 0.69 scout pass found them true at this pin, but
+    the stamp records a verification, so it moves only after the rules are
+    re-read against the 0.69 source. Small; ride it with item 7 or 8.
 
 ## Verified unchanged, no work
 

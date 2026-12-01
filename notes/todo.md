@@ -609,6 +609,29 @@ classes.
 
 ## Venue and protocol
 
+- **Order attribution races a ledger reset or TTL collection.** Found in the
+  2026-12-01 spar over venue order id uniqueness, which it does not depend on.
+  `discard_account` and `collect_account` retire an account's `order_owners`
+  claims by account name, while the sweeper claims and later resolves
+  ownership in separate calls from an `Arc<Account>` it may hold across the
+  reset. Two interleavings: cleanup deletes a fresh claim between the sweep's
+  `claim_produced_orders` and `deliver`, so the lookup misses and the frame
+  takes the broadcast fallback to every account; or a sweep holding the old
+  ledger claims after cleanup and its frame is delivered by name to the
+  successor ledger's lane. Moving the `retain` under the accounts lock does
+  not close either. The fix is publication that validates the producing
+  ledger's incarnation and selects lanes for it in one synchronized step,
+  with an owner-map miss failing closed for an order frame.
+
+- **Liquidation close order is lexical over position ids.** The margin
+  liquidation, risk flatten and off-river retirement paths sort positions by
+  `(symbol, position_id)` as strings, so a hedging ledger's `SYM-9-<ns>`
+  closes after its `SYM-10-<ns>`, and a caller-supplied id beginning
+  `SYM-<n>-` compares against the venue's random per-ledger namespace, so its
+  close order against a minted leg can differ between launches. Mint order is
+  not what decides which leg closes first. Needs a close-order key independent
+  of the id string, such as a per-ledger ordinal on the position.
+
 - **One residual divergence between the boat implementation and the glossary's
   Boat entry.** The two concrete divergences the cold review raised landed on
   2026-08-27: the owner discriminator left the boat key, so identical named

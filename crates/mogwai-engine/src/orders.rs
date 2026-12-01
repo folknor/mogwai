@@ -440,8 +440,7 @@ impl Engine {
             }];
         }
         if self.oms_type == mogwai_protocol::OmsType::Hedging && order.position_id.is_none() {
-            self.position_seq = self.position_seq.saturating_add(1);
-            order.position_id = Some(format!("{}-{}", order.symbol, self.position_seq));
+            order.position_id = Some(self.next_position_id(&order.symbol));
         }
         // The group's members travel into `validate_link` on this pass too, not just
         // the dry one. A child may name a parent that has not been accepted yet,
