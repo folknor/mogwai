@@ -1161,6 +1161,16 @@ classes.
   instead of something to guess. That is a brokkr feature and a new convention;
   mogwai's side is only adopting it once brokkr can enumerate it.
 
+- **The fixes kept from the ride-bound chain have no test that fails without
+  them.** Nothing drives `OrderOutcome::Revoked` from a real command (the only
+  mention in tests is a name in a panic helper), nothing exercises
+  `holds_connection` on the resume and post-resume capture gates, nothing drives
+  the sweeper's replaced-hull check (a hull wound down and re-placed under one
+  key between two passes), and the terminating flatten's final `AccountState`
+  append is not asserted by the sweep policy tests, which check the verdict and
+  the lock only. Each wants a regression test bite-checked by reverting its
+  guard as a text edit.
+
 ## Documentation
 
 - **`docs/havoc.md` does not say where a duplicated fill lands on a nautilus
@@ -1176,6 +1186,27 @@ classes.
   landed 2026-08-26 and step two split it into five part files on 2026-08-27,
   byte-for-byte under a coverage assertion, with the map left at
   `architecture.md`.
+
+- **Three stale or misplaced statements around the boat and the eviction-reconnect
+  test.** `reference/architecture-delivery.md` lists `published_ns` among a
+  boat's per-river state, but no such field exists in the code (the boat holds
+  its clock, tape, `last_swept_ns`, sweep-pass counter, reading memo, extremes
+  and volatility window, so the list is also incomplete); the same file says
+  "the account counts its passengers per boat", which the connection registry
+  replaced with a per-connection ride, and that sentence sits on one over-long
+  line; and in `run.rs` the doc block describing the eviction-reconnect frontier
+  stall (ending "The frontier is the thing itself") is stacked above
+  `accept_resting`, so that helper carries two unrelated doc blocks and
+  `an_eviction_reconnect_rebases_a_frontier_from_the_departed_cursor` has none.
+  Reword the first two so no list or count is hard-coded, and move the third
+  block onto its test.
+
+- **`reference/nautilus.md` carries a 0.67 stamp over text that now describes
+  0.69.** The money section opens "Verified at 0.67" yet its text covers the
+  snapshot-completeness flag that arrived with 0.69, and rule 4 (margin routed
+  by `instrument_id`, the collapse rule several adapter paths depend on) is
+  stamped 0.67 while the pin is 0.69. Re-read both against the pinned release
+  and restamp, or split the stamp per claim.
 
 ## Infrastructure
 
