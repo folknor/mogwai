@@ -386,6 +386,7 @@ async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Respons
     };
     let mut reservation = match state.run.reserve_admission(
         account_id.as_str(),
+        callsign,
         seat,
         resetting,
         observed_incarnation,
@@ -395,8 +396,9 @@ async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Respons
             return Err((
                 StatusCode::CONFLICT,
                 format!(
-                    "account {account} was reset while this upgrade was being decided, so its \
-                     funding and policy were checked against a ledger that no longer exists; retry",
+                    "account {account} changed while this upgrade was being decided - its ledger \
+                     was reset, or a connection presenting this callsign arrived - so its funding, \
+                     policy and reset were decided against a ledger it will not get; retry",
                     account = account_id.as_str()
                 ),
             )
@@ -565,7 +567,7 @@ async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Respons
         // still better than a socket that looks admitted and receives nothing.
         let (attach, committed) = state.run.commit_admission(
             &mut reservation,
-            callsign.as_deref(),
+            &account_state,
             Some(ticket.boat().key()),
             claimed,
         )?;
@@ -715,22 +717,18 @@ async fn dispatch_command(
     let class = CommandClass::of(&cmd);
     match process_order_cmd(cmd, state, &state.run, lanes, symbol, boat, account_state).await {
         OrderOutcome::Produced {
-            mut events,
+            events,
             reservation,
         }
         | OrderOutcome::Refused {
-            mut events,
+            events,
             reservation,
         } => {
-            // Attribution happens here rather than inside `process_order_cmd`
-            // because this is the one place holding both the produced events and
-            // the lanes whose id names the submitter.
+            // No attribution is owed here: every event, query rows included,
+            // came from this passenger's own ledger and goes to its own lane.
             //
-            // Claim first, then scope: a submit that is immediately queried in
-            // the same batch would otherwise have its own row dropped.
-            //
-            // Do not put an `.await` between here and `submit_produced`, and the
-            // reason is not style. Teardown aborts this dispatcher, so a yield
+            // Do not put an `.await` between the engine pass and
+            // `submit_produced`, and the reason is not style. Teardown aborts this dispatcher, so a yield
             // here could discard the local events after the engine mutation.
             // `process_order_cmd` released the engine lock
             // before returning, so the order below is already visible to the
@@ -744,15 +742,12 @@ async fn dispatch_command(
             // That does not happen today, and the protection is timing rather
             // than design. The sweeper must gather `pending_scans`, walk the
             // tape - the dominant cost in the system - re-lock and apply before
-            // it can deliver, while this stretch is three cheap synchronous
-            // calls that never yield. Inverting them needs this thread preempted
+            // it can deliver, while this stretch is one cheap synchronous call
+            // that never yields. Inverting them needs this thread preempted
             // for milliseconds inside a window with no yield point in it. Add an
             // await here and that window becomes a scheduling decision instead,
             // at which point the fix is to enqueue while still holding the engine
             // guard rather than to hope.
-            let account = account_state.account_id.as_str();
-            state.run.track_ownership(&events, account);
-            state.run.scope_query_rows(&mut events, account);
             drop(lanes.submit_produced(reservation, Instant::now(), class, events));
         }
         OrderOutcome::NotAdmitted(frame) | OrderOutcome::Diagnostic(frame) => {

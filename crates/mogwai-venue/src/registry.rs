@@ -177,6 +177,14 @@ enum Phase {
 struct ConnectionRecord {
     id: u64,
     callsign: Option<String>,
+    /// Which ledger this connection was committed onto: the run-unique
+    /// `Account::ledger` of the engine its passenger holds. Fixed for the
+    /// connection's life, because a passenger keeps the `Arc<Account>` it was
+    /// admitted with and never re-reads the account map. Swept delivery
+    /// selects lanes by this rather than by account name, so a sweep still
+    /// holding a ledger that a reset or a TTL collection has since replaced
+    /// reaches only connections of that same ledger and never its successor.
+    ledger: u64,
     phase: Phase,
     /// The boat this connection reads, and the only record of the ride. A ride
     /// is a property of the connection rather than a counted per-account map:
@@ -296,6 +304,10 @@ pub(crate) struct Reservation {
     id: u64,
     incarnation: u64,
     resetting: bool,
+    /// The identity this admission presents. Decided at reserve, where it
+    /// guards the reset decision, and carried to the commit so the eviction
+    /// rule is applied to the same callsign that guard was applied to.
+    callsign: Option<String>,
     /// What this admission intends to ride. Kept so a test can read back what
     /// was reserved; the commit takes the ride it actually placed, because the
     /// boat is the authority on that once it exists.
@@ -363,6 +375,9 @@ pub(crate) struct Committed {
 pub(crate) struct BoundLane {
     pub(crate) id: u64,
     pub(crate) account_id: String,
+    /// The ledger the connection was committed onto; see
+    /// `ConnectionRecord::ledger`.
+    pub(crate) ledger: u64,
     pub(crate) lanes: ExecLanes,
 }
 
@@ -420,9 +435,24 @@ impl ConnectionRegistry {
     /// what makes the identity boundary in the module docs real: a check taken
     /// against a ledger some other admission has since replaced can no longer
     /// be carried into a commit.
+    ///
+    /// The reset decision itself is revalidated here too, because the
+    /// incarnation alone cannot see it go stale. `resetting` was decided
+    /// before this lock from "no connection presents this callsign", and a
+    /// non-resetting admission that commits a connection presenting it in
+    /// the meantime leaves the incarnation unchanged. Admitting the reset
+    /// then would discard the ledger that connection is trading while the
+    /// commit spared it for sharing the callsign: two live sockets of one
+    /// account on two books. So a resetting reservation finding a
+    /// connection that presents its callsign is refused `LedgerMoved`, and
+    /// the retry decides afresh against the ledger it will actually get.
+    /// The reservation then holds the account exclusively until commit, so
+    /// no such connection can arrive after this check. An absent callsign
+    /// matches nothing, exactly as `Run::has_matching_identity_on` reads it.
     pub(crate) fn reserve(
         self: &std::sync::Arc<Self>,
         account_id: &str,
+        callsign: Option<&str>,
         seat: Seat,
         resetting: bool,
         observed_incarnation: u64,
@@ -435,6 +465,15 @@ impl ConnectionRegistry {
             return Err(AdmissionRefusal::Busy);
         }
         if entry.incarnation != observed_incarnation {
+            return Err(AdmissionRefusal::LedgerMoved);
+        }
+        if resetting
+            && let Some(callsign) = callsign
+            && entry
+                .connections
+                .iter()
+                .any(|conn| conn.callsign.as_deref() == Some(callsign))
+        {
             return Err(AdmissionRefusal::LedgerMoved);
         }
         // One ledger, one clock per river, decided over both halves of that
@@ -471,6 +510,7 @@ impl ConnectionRegistry {
             id,
             incarnation,
             resetting,
+            callsign: callsign.map(str::to_owned),
             seat,
             committed: false,
         })
@@ -504,13 +544,19 @@ impl ConnectionRegistry {
     /// the first is what binds lanes the registry will never deliver to. An
     /// unreachable arm that returns a success is a claim nothing checks; one
     /// that returns `None` is a claim the caller has to answer.
+    ///
+    /// `ledger` is the `Account::ledger` of the account the caller claimed
+    /// inside this reservation, recorded on the connection so swept delivery
+    /// can select its lanes by ledger rather than by name.
     pub(crate) fn commit(
         &self,
         reservation: &mut Reservation,
-        callsign: Option<&str>,
+        ledger: u64,
         ride: Option<BoatKey>,
         evicts: bool,
     ) -> Option<Committed> {
+        let callsign = reservation.callsign.clone();
+        let callsign = callsign.as_deref();
         let connection_id = self.next_connection.fetch_add(1, Ordering::Relaxed);
         let mut entries = self.locked();
         let Some(entry) = entries.get_mut(&reservation.account_id) else {
@@ -591,6 +637,7 @@ impl ConnectionRegistry {
                 conn.lanes.take().map(|lanes| BoundLane {
                     id: conn.id,
                     account_id: reservation.account_id.clone(),
+                    ledger: conn.ledger,
                     lanes,
                 })
             })
@@ -608,6 +655,7 @@ impl ConnectionRegistry {
         entry.connections.push(ConnectionRecord {
             id: connection_id,
             callsign: callsign.map(str::to_owned),
+            ledger,
             phase: Phase::Committed,
             ride,
             lanes: None,
@@ -690,6 +738,7 @@ impl ConnectionRegistry {
                     conn.lanes.clone().map(|lanes| BoundLane {
                         id: conn.id,
                         account_id: account_id.clone(),
+                        ledger: conn.ledger,
                         lanes,
                     })
                 })
@@ -847,7 +896,7 @@ mod tests {
     #[test]
     fn an_account_with_no_connection_is_frozen() {
         let registry = ConnectionRegistry::new();
-        let reservation = registry.reserve("A", seat(), false, 1).unwrap();
+        let reservation = registry.reserve("A", None, seat(), false, 1).unwrap();
         drop(reservation);
         assert!(registry.is_frozen("A"));
     }
@@ -858,8 +907,8 @@ mod tests {
         // are zero readers, and the account must not read as unattended - a
         // freeze there retires a book because a socket arrived.
         let registry = ConnectionRegistry::new();
-        let mut reservation = registry.reserve("A", seat(), false, 1).unwrap();
-        drop(registry.commit(&mut reservation, None, None, true));
+        let mut reservation = registry.reserve("A", None, seat(), false, 1).unwrap();
+        drop(registry.commit(&mut reservation, 0, None, true));
         assert!(!registry.is_frozen("A"));
         assert!(registry.frozen_for("A").is_none());
     }
@@ -867,8 +916,8 @@ mod tests {
     #[test]
     fn a_committed_admission_that_never_reads_freezes_on_release() {
         let registry = ConnectionRegistry::new();
-        let mut reservation = registry.reserve("A", seat(), false, 1).unwrap();
-        drop(registry.commit(&mut reservation, None, None, true));
+        let mut reservation = registry.reserve("A", None, seat(), false, 1).unwrap();
+        drop(registry.commit(&mut reservation, 0, None, true));
         registry.release("A", 1);
         assert!(registry.is_frozen("A"));
     }
@@ -876,11 +925,13 @@ mod tests {
     #[test]
     fn a_rolled_back_reservation_leaves_a_live_account_live() {
         let registry = ConnectionRegistry::new();
-        let mut first = registry.reserve("A", seat(), false, 1).unwrap();
-        drop(registry.commit(&mut first, Some("one"), None, true));
+        let mut first = registry
+            .reserve("A", Some("one"), seat(), false, 1)
+            .unwrap();
+        drop(registry.commit(&mut first, 0, None, true));
         // The reservation is dropped without committing, exactly as an upgrade
         // that fails placement or has its future cancelled would leave it.
-        let second = registry.reserve("A", seat(), false, 1).unwrap();
+        let second = registry.reserve("A", None, seat(), false, 1).unwrap();
         drop(second);
         assert!(!registry.is_frozen("A"));
     }
@@ -888,9 +939,9 @@ mod tests {
     #[test]
     fn one_admission_at_a_time_per_account() {
         let registry = ConnectionRegistry::new();
-        let _first = registry.reserve("A", seat(), false, 1).unwrap();
+        let _first = registry.reserve("A", None, seat(), false, 1).unwrap();
         assert!(matches!(
-            registry.reserve("A", seat(), false, 1),
+            registry.reserve("A", None, seat(), false, 1),
             Err(AdmissionRefusal::Busy)
         ));
     }
@@ -902,10 +953,10 @@ mod tests {
     #[test]
     fn a_second_cadence_on_one_river_is_refused() {
         let registry = ConnectionRegistry::new();
-        let mut first = registry.reserve("A", seat(), false, 1).unwrap();
-        drop(registry.commit(&mut first, None, Some(ride(1.0)), true));
+        let mut first = registry.reserve("A", None, seat(), false, 1).unwrap();
+        drop(registry.commit(&mut first, 0, Some(ride(1.0)), true));
         assert!(matches!(
-            registry.reserve("A", seat_at(2_000_000), false, 1),
+            registry.reserve("A", None,seat_at(2_000_000), false, 1),
             Err(AdmissionRefusal::CadenceConflict(held)) if held == seat()
         ));
     }
@@ -917,14 +968,14 @@ mod tests {
     #[test]
     fn a_second_cadence_on_another_river_is_admitted() {
         let registry = ConnectionRegistry::new();
-        let mut first = registry.reserve("A", seat(), false, 1).unwrap();
-        drop(registry.commit(&mut first, None, Some(ride(1.0)), true));
+        let mut first = registry.reserve("A", None, seat(), false, 1).unwrap();
+        drop(registry.commit(&mut first, 0, Some(ride(1.0)), true));
         let elsewhere = Seat {
             river: RiverKey::synthetic(2),
             speed_micros: 2_000_000,
             start_ns: None,
         };
-        assert!(registry.reserve("A", elsewhere, false, 1).is_ok());
+        assert!(registry.reserve("A", None, elsewhere, false, 1).is_ok());
     }
 
     fn named_ride(start_ns: u64) -> BoatKey {
@@ -942,13 +993,13 @@ mod tests {
     fn a_second_placement_on_one_river_is_refused_at_one_cadence() {
         let registry = ConnectionRegistry::new();
         let mut first = registry
-            .reserve("A", seat_starting(1_000), false, 1)
+            .reserve("A", None, seat_starting(1_000), false, 1)
             .unwrap();
-        drop(registry.commit(&mut first, None, Some(named_ride(1_000)), true));
+        drop(registry.commit(&mut first, 0, Some(named_ride(1_000)), true));
         // A different named window start, same river, same speed.
         assert!(
             matches!(
-                registry.reserve("A", seat_starting(1_500), false, 1),
+                registry.reserve("A", None,seat_starting(1_500), false, 1),
                 Err(AdmissionRefusal::PlacementConflict(held))
                     if held == seat_starting(1_000)
             ),
@@ -958,7 +1009,7 @@ mod tests {
         // named and an unnamed ride of one river is the same refusal.
         assert!(
             matches!(
-                registry.reserve("A", seat(), false, 1),
+                registry.reserve("A", None,seat(), false, 1),
                 Err(AdmissionRefusal::PlacementConflict(held))
                     if held == seat_starting(1_000)
             ),
@@ -968,7 +1019,7 @@ mod tests {
         // must still be admitted - whatever end each passenger carries.
         assert!(
             registry
-                .reserve("A", seat_starting(1_000), false, 1)
+                .reserve("A", None, seat_starting(1_000), false, 1)
                 .is_ok()
         );
     }
@@ -980,16 +1031,16 @@ mod tests {
     fn a_differing_speed_still_reads_as_a_cadence_conflict() {
         let registry = ConnectionRegistry::new();
         let mut first = registry
-            .reserve("A", seat_starting(1_000), false, 1)
+            .reserve("A", None, seat_starting(1_000), false, 1)
             .unwrap();
-        drop(registry.commit(&mut first, None, Some(named_ride(1_000)), true));
+        drop(registry.commit(&mut first, 0, Some(named_ride(1_000)), true));
         let faster = Seat {
             river: RiverKey::synthetic(1),
             speed_micros: 2_000_000,
             start_ns: None,
         };
         assert!(matches!(
-            registry.reserve("A", faster, false, 1),
+            registry.reserve("A", None, faster, false, 1),
             Err(AdmissionRefusal::CadenceConflict(_))
         ));
     }
@@ -999,28 +1050,34 @@ mod tests {
     #[test]
     fn a_departed_ride_stops_refusing_a_new_cadence() {
         let registry = ConnectionRegistry::new();
-        let mut first = registry.reserve("A", seat(), false, 1).unwrap();
+        let mut first = registry.reserve("A", None, seat(), false, 1).unwrap();
         let committed = registry
-            .commit(&mut first, None, Some(ride(1.0)), true)
+            .commit(&mut first, 0, Some(ride(1.0)), true)
             .expect("a live reservation commits");
         registry.release("A", committed.connection_id);
-        assert!(registry.reserve("A", seat_at(2_000_000), false, 1).is_ok());
+        assert!(
+            registry
+                .reserve("A", None, seat_at(2_000_000), false, 1)
+                .is_ok()
+        );
     }
 
     #[test]
     fn a_reset_ledger_may_bind_any_seat() {
         let registry = ConnectionRegistry::new();
-        let mut first = registry.reserve("A", seat(), false, 1).unwrap();
-        drop(registry.commit(&mut first, None, Some(ride(1.0)), true));
+        let mut first = registry.reserve("A", None, seat(), false, 1).unwrap();
+        drop(registry.commit(&mut first, 0, Some(ride(1.0)), true));
         let faster = seat_at(4_000_000);
-        let reserved = registry.reserve("A", faster.clone(), true, 1).unwrap();
+        let reserved = registry
+            .reserve("A", None, faster.clone(), true, 1)
+            .unwrap();
         assert_eq!(reserved.seat(), &faster);
     }
 
     #[test]
     fn reset_identity_moves_on_commit_and_not_on_proposal() {
         let registry = ConnectionRegistry::new();
-        let proposed = registry.reserve("A", seat(), true, 1).unwrap();
+        let proposed = registry.reserve("A", None, seat(), true, 1).unwrap();
         assert_eq!(
             registry.incarnation("A"),
             1,
@@ -1033,8 +1090,8 @@ mod tests {
             "a rolled-back proposal left ledger identity unchanged"
         );
 
-        let mut committed = registry.reserve("A", seat(), true, 1).unwrap();
-        drop(registry.commit(&mut committed, None, Some(ride(1.0)), true));
+        let mut committed = registry.reserve("A", None, seat(), true, 1).unwrap();
+        drop(registry.commit(&mut committed, 0, Some(ride(1.0)), true));
         assert_ne!(
             registry.incarnation("A"),
             1,
@@ -1057,13 +1114,15 @@ mod tests {
         let observed = registry.incarnation("A");
 
         // The first socket's resetting admission commits, replacing the ledger.
-        let mut resetting = registry.reserve("A", seat(), true, observed).unwrap();
-        drop(registry.commit(&mut resetting, Some("first"), Some(ride(1.0)), true));
+        let mut resetting = registry
+            .reserve("A", Some("first"), seat(), true, observed)
+            .unwrap();
+        drop(registry.commit(&mut resetting, 0, Some(ride(1.0)), true));
 
         // The second socket now tries to admit on checks nothing supports.
         assert!(
             matches!(
-                registry.reserve("A", seat(), false, observed),
+                registry.reserve("A", None, seat(), false, observed),
                 Err(AdmissionRefusal::LedgerMoved)
             ),
             "an admission carrying checks against a replaced ledger was admitted"
@@ -1071,7 +1130,7 @@ mod tests {
         // And a socket that reads the ledger that actually exists is admitted.
         let fresh = registry.incarnation("A");
         assert!(
-            registry.reserve("A", seat(), false, fresh).is_ok(),
+            registry.reserve("A", None, seat(), false, fresh).is_ok(),
             "an admission that read the ledger it will be served was refused"
         );
     }
@@ -1085,13 +1144,15 @@ mod tests {
     fn collection_refuses_an_account_an_admission_has_reached_first() {
         let registry = ConnectionRegistry::new();
         let observed = registry.incarnation("A");
-        let mut reservation = registry.reserve("A", seat(), false, observed).unwrap();
+        let mut reservation = registry
+            .reserve("A", None, seat(), false, observed)
+            .unwrap();
         assert!(
             !registry.collect("A"),
             "a live reservation forbids collection, or its commit finds no entry"
         );
         let committed = registry
-            .commit(&mut reservation, None, None, true)
+            .commit(&mut reservation, 0, None, true)
             .expect("a live reservation commits");
         assert!(
             !registry.collect("A"),
@@ -1117,33 +1178,78 @@ mod tests {
         assert!(registry.collect("A"));
         assert!(
             matches!(
-                registry.reserve("A", seat(), false, observed),
+                registry.reserve("A", None, seat(), false, observed),
                 Err(AdmissionRefusal::LedgerMoved)
             ),
             "checks taken against a collected ledger were carried into a reservation"
         );
         // An admission that samples the reborn entry is served.
         let fresh = registry.incarnation("A");
-        assert!(registry.reserve("A", seat(), false, fresh).is_ok());
+        assert!(registry.reserve("A", None, seat(), false, fresh).is_ok());
     }
 
     #[test]
     fn a_shared_callsign_coexists_and_a_different_one_displaces() {
         let registry = ConnectionRegistry::new();
-        let mut first = registry.reserve("A", seat(), false, 1).unwrap();
-        drop(registry.commit(&mut first, Some("leg"), None, true));
-        let mut second = registry.reserve("A", seat(), false, 1).unwrap();
+        let mut first = registry
+            .reserve("A", Some("leg"), seat(), false, 1)
+            .unwrap();
+        drop(registry.commit(&mut first, 0, None, true));
+        let mut second = registry
+            .reserve("A", Some("leg"), seat(), false, 1)
+            .unwrap();
         let committed = registry
-            .commit(&mut second, Some("leg"), None, true)
+            .commit(&mut second, 0, None, true)
             .expect("a live reservation commits");
         assert!(committed.displaced.is_empty());
-        let mut third = registry.reserve("A", seat(), false, 1).unwrap();
+        let mut third = registry
+            .reserve("A", Some("other"), seat(), false, 1)
+            .unwrap();
         let committed = registry
-            .commit(&mut third, Some("other"), None, true)
+            .commit(&mut third, 0, None, true)
             .expect("a live reservation commits");
         // Neither incumbent had bound lanes, so nothing is handed back to
         // close; what matters is that they are no longer registered.
         assert!(committed.displaced.is_empty());
         assert!(!registry.is_frozen("A"));
+    }
+
+    /// A reset decided against a callsign nobody presented is stale once a
+    /// connection presenting it commits, and the incarnation cannot see that:
+    /// a non-resetting commit leaves it alone. Interleaving forced by hand.
+    ///
+    /// Admitted, the reset would discard the ledger the sharing connection
+    /// trades on while the commit spared that connection for sharing the
+    /// callsign - two live sockets of one account on two books.
+    #[test]
+    fn a_reset_decided_before_a_shared_callsign_arrived_cannot_reserve() {
+        let registry = ConnectionRegistry::new();
+        // The resetting socket samples the identity and decides, with no
+        // connection presenting `x`, that it will reset.
+        let observed = registry.incarnation("A");
+        // A socket presenting `x` reuses the ledger and commits first.
+        let mut reuse = registry
+            .reserve("A", Some("x"), seat(), false, observed)
+            .unwrap();
+        drop(registry.commit(&mut reuse, 1, None, true));
+        assert_eq!(
+            registry.incarnation("A"),
+            observed,
+            "the fixture needs the identity unmoved, or the old guard would already refuse"
+        );
+        assert!(
+            matches!(
+                registry.reserve("A", Some("x"), seat(), true, observed),
+                Err(AdmissionRefusal::LedgerMoved)
+            ),
+            "a stale reset decision was admitted beside a connection sharing its callsign"
+        );
+        // A reset presenting another callsign evicts rather than coexists, so
+        // it splits nothing and is still admitted.
+        assert!(
+            registry
+                .reserve("A", Some("y"), seat(), true, observed)
+                .is_ok()
+        );
     }
 }

@@ -38,9 +38,11 @@ Delivery is attributed, not broadcast, which is what makes the per-account
 ledger worth having on the wire as well as in memory. A sweep executes one engine
 pass per account, and each frame it produces reaches only the passengers of the
 account it is
-about: an order-scoped frame goes to the account that submitted the order, and an
-`AccountState` goes to the account it names. What reaches every connection is
-what is genuinely about the venue - a fault, a run completion, a feed gap.
+about: an order-scoped frame and an `AccountState` go to the connections of the
+ledger whose pass produced them, selected by ledger identity rather than by
+account name, so a replaced ledger never reaches its successor's sockets. What
+reaches every connection is what is genuinely about the venue - a fault, a run
+completion, a feed gap.
 
 The account snapshot was the last frame to get this, and until it did, an
 N-account venue sent every socket all N snapshots on every pass. A consumer that
@@ -115,6 +117,15 @@ against a ledger that no longer exists can never be carried into a commit.
 Sampling the identity inside the reservation instead, or replacing the ledger
 after the commit, restores a window in which the check agrees with its own
 mutation.
+
+The incarnation cannot see one staleness: the reset decision itself. It is made
+from "no connection presents this callsign", and a non-resetting admission
+presenting that callsign can commit in between without moving the identity.
+Admitting the reset then would spare that connection for sharing the callsign
+and discard the ledger it trades on - two live sockets of one account on two
+books. So a resetting reservation that finds a connection presenting its
+callsign is refused with the same retryable `409`, and the retry decides again
+against the ledger it will actually get.
 
 That whole tail - the ledger replacement, the commit, the displaced closes and
 the instrument registration - runs in a task of its own, spawned and then

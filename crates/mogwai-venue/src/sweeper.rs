@@ -179,9 +179,9 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                 if !cancelled.is_empty() {
                     let shape = engine.book_shape();
                     crate::http::stamp_account_risk(&engine, account_state, &mut cancelled);
-                    deliver_produced(
+                    deliver(
                         &sweep.run,
-                        account_state.account_id.as_str(),
+                        account_state,
                         &shape,
                         &cancelled,
                         cancelled.len(),
@@ -565,9 +565,9 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     crate::http::stamp_account_risk(&engine, account_state, &mut events);
                     drop(engine);
                     if !events.is_empty() {
-                        deliver_produced(
+                        deliver(
                             &sweep.run,
-                            account_state.account_id.as_str(),
+                            account_state,
                             &shape,
                             &events,
                             emitted,
@@ -921,9 +921,8 @@ fn apply_engine_pass_on_clock(
 /// through a price, and making it decide is what would wedge a book permanently
 /// once a batch outgrew the fixed per-connection budget.
 ///
-/// Attributed, not broadcast. An order-scoped frame reaches only the connection
-/// that submitted the order, and an account-scoped one only the connections
-/// bound to that account; what reaches everyone is what is genuinely about the
+/// Attributed, not broadcast. An order-scoped or account-scoped frame reaches
+/// only the connections of the ledger that produced it; what reaches everyone is what is genuinely about the
 /// venue - a fault, a completion, a feed gap. This used to
 /// broadcast unconditionally, so a socket received `OrderFilled` for orders
 /// another socket placed. That was invisible while one connection per venue was
@@ -939,32 +938,22 @@ fn apply_engine_pass_on_clock(
 ///
 /// The reservation is taken against the unfiltered batch size, so a connection
 /// reserves for frames it may not receive. Over-reserving is the safe direction:
-/// sizing per connection would mean walking the ownership table once per lane
-/// before knowing what to reserve, and a refusal costs the consumer only a
-/// requery.
-/// Claim and then deliver a batch one account's ledger just produced.
+/// sizing per connection would mean filtering the batch once per lane before
+/// knowing what to reserve, and a refusal costs the consumer only a requery.
 ///
-/// The claim is fused to the delivery so no production site can take one
-/// without the other: a venue-originated order in the batch (a liquidation
-/// the venue minted) has no submitting connection, and the only instant its
-/// account is knowable without ambient delivery context is here, where the
-/// batch is still attached to the account whose engine pass produced it.
-/// See [`Run::claim_produced_orders`] for the whole argument.
-fn deliver_produced(
-    run: &Arc<Run>,
-    producer: &str,
-    shape: &mogwai_protocol::sizing::BookShape,
-    events: &[VenueMessage],
-    emitted: usize,
-    originated: usize,
-    ts: u64,
-) {
-    run.claim_produced_orders(events, producer);
-    deliver(run, shape, events, emitted, originated, ts);
-}
-
+/// Routed by the producing ledger, which is the one thing a swept batch knows
+/// for certain: it is one engine pass over `producer`'s ledger, so every order
+/// it names is that ledger's - a consumer's submission and a venue-minted
+/// liquidation alike - and its account snapshot is that ledger's snapshot. A
+/// ledger-owned frame goes to the lanes committed onto `producer.ledger` and
+/// to no other, which is what keeps a pass that outlived its ledger - a reset
+/// or a TTL collection replaced it under the same name while the sweep held
+/// its `Arc` - away from the successor's connections. There used to be a
+/// run-wide order ownership table here instead, retired by account name, and
+/// both of those races went through it; see `Run::next_ledger`.
 fn deliver(
     run: &Arc<Run>,
+    producer: &crate::run::Account,
     shape: &mogwai_protocol::sizing::BookShape,
     events: &[VenueMessage],
     emitted: usize,
@@ -975,35 +964,30 @@ fn deliver(
     let mut closed = Vec::new();
     enum Route {
         Everyone,
-        Account(String),
+        Ledger,
         Drop,
     }
-    // Resolved once for the batch rather than once per lane: the ownership
-    // lookup takes the run's mutex, and a batch crossing N connections would
-    // otherwise take it N times for the same answers.
     let routes: Vec<Route> = events
         .iter()
         .map(|event| match crate::run::audience(event) {
             crate::run::Audience::Venue => Route::Everyone,
-            crate::run::Audience::Account(account) => Route::Account(account.as_str().to_owned()),
-            // Every order-scoped frame reaching this point is claimed: the
-            // dispatcher claims consumer submissions at acceptance, and
-            // `deliver_produced` claims venue-originated orders for the
-            // ledger that produced them. A miss is therefore a bug in whoever
-            // built the batch, not a class of order - reported, then routed
-            // to everyone, because an account missing its own fill is still
-            // the worse wrong while the bug lives.
-            crate::run::Audience::Order(id) => run.order_owner(id).map_or_else(
-                || {
-                    tracing::warn!(
-                        venue_order_id = %id,
-                        "an unclaimed order reached swept delivery; its frames were broadcast - \
-                         the production site failed to claim it"
-                    );
-                    Route::Everyone
-                },
-                Route::Account,
-            ),
+            // The frame names its own account, and that name is checked
+            // against the producer rather than trusted or ignored: a snapshot
+            // of another account in this batch is a defect in whoever built
+            // it, and delivering it to either account would be wrong.
+            crate::run::Audience::Account(account) if *account == producer.account_id => {
+                Route::Ledger
+            }
+            crate::run::Audience::Account(account) => {
+                tracing::warn!(
+                    named = %account.as_str(),
+                    producer = %producer.account_id.as_str(),
+                    "a swept frame named an account other than the ledger that produced it and \
+                     was dropped"
+                );
+                Route::Drop
+            }
+            crate::run::Audience::Order => Route::Ledger,
             // A requester-scoped frame has no business in a swept batch: it
             // belongs to the connection that issued the request, which this
             // path cannot know, and broadcasting it would leak one consumer's
@@ -1034,7 +1018,7 @@ fn deliver(
             .zip(&routes)
             .filter(|(_, route)| match route {
                 Route::Everyone => true,
-                Route::Account(owner) => *owner == bound.account_id,
+                Route::Ledger => bound.ledger == producer.ledger,
                 Route::Drop => false,
             })
             .map(|(event, _)| event.clone())
@@ -1056,15 +1040,6 @@ fn deliver(
             closed.push((bound.account_id.clone(), bound.id));
         }
     }
-    // No ownership bookkeeping here, deliberately - but the reason changed in
-    // 2026-08-20 and the old one is recorded so it is not re-derived: this
-    // function used to argue a sweep-produced order had "nobody to claim it
-    // for". It does - the account whose ledger produced it - and
-    // `deliver_produced` claims it before this function runs, because the only
-    // place the producer is knowable without ambient delivery context is at
-    // production. Delivery itself stays a pure function of the batch. Claims
-    // retire with the account, never on a terminal frame, because
-    // `QueryOrders` reports terminal rows by design.
     // A lane whose receiver is gone is a connection that is already tearing
     // down; retiring it here means a wedged socket cannot make every later pass
     // pay for it.
@@ -1344,14 +1319,14 @@ mod tests {
         );
     }
 
-    /// A fill on one connection's order must not reach another connection.
+    /// A fill swept on one account's ledger must not reach another account.
     ///
     /// The whole point of the attribution in `deliver`: before it, every bound
     /// lane received every sweep-produced frame, so an account was told about
     /// orders it never placed. Reverting the filter makes the second assertion
     /// fail - the unrelated connection receives the fill.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_swept_fill_reaches_only_the_connection_that_submitted_the_order() {
+    async fn a_swept_fill_reaches_only_the_account_whose_ledger_produced_it() {
         let run = crate::run::test_run();
         // Admitted through the real path, because a lane only becomes
         // deliverable once its connection has been committed and reaches its
@@ -1365,10 +1340,8 @@ mod tests {
         run.bind_lanes(mine.clone(), "MOGWAI-001", None);
         run.bind_lanes(theirs.clone(), "MOGWAI-002", None);
         let order: mogwai_protocol::VenueOrderId = "V-1".into();
-        run.claim_order(order.clone(), "MOGWAI-001");
+        let producer = run.account(&mine_account);
 
-        // A partial fill, so the batch does not also retire the claim it is
-        // being attributed by; the assertion is about delivery, not cleanup.
         let events = vec![VenueMessage::OrderFilled(mogwai_protocol::OrderFilled {
             client_order_id: "C-1".into(),
             venue_order_id: order,
@@ -1386,6 +1359,7 @@ mod tests {
         })];
         deliver(
             &run,
+            &producer,
             &mogwai_protocol::sizing::BookShape {
                 balances: 1,
                 positions: 1,
@@ -1410,18 +1384,92 @@ mod tests {
         );
     }
 
+    /// A ledger replaced under the same name while a sweep held it cannot
+    /// reach its successor's connections.
+    ///
+    /// The sweep takes its `Arc<Account>`s at the top of a pass and holds them
+    /// across awaits, so a reconnect reset can replace the ledger before the
+    /// pass delivers. Routed by account name, the old ledger's fill reached the
+    /// successor's lane; routed by ledger, it reaches nobody the successor
+    /// owns. Sequenced exactly as `/ws` sequences a reset, with the stale pass
+    /// forced rather than raced. Routing `Route::Ledger` by `bound.account_id`
+    /// instead makes the first assertion fail.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_replaced_ledgers_fill_never_reaches_its_successor() {
+        let run = crate::run::tests::run_with_reset(1_000, 400, None, true);
+        let account = AccountId::parse("RESET-002").unwrap();
+        // The ledger a sweep pass took before the reset.
+        let stale = run.account(&account);
+        let observed = run.ledger_incarnation(&account);
+        let resetting = run.claim_discards_ledger(&account, true, Some("new"));
+        assert!(resetting, "the fixture must actually reset");
+        let mut reservation = run
+            .reserve_admission(
+                account.as_str(),
+                Some("new"),
+                crate::registry::Seat {
+                    river: run.rivers.test_key("BTCUSDT"),
+                    speed_micros: crate::boatyard::quantize_speed(1.0).unwrap(),
+                    start_ns: None,
+                },
+                resetting,
+                observed,
+            )
+            .unwrap();
+        let fresh = run.claim_account(&account, true, Some("new"), resetting);
+        assert_ne!(fresh.ledger, stale.ledger, "the reset minted a new ledger");
+        let (_attach, committed) = run
+            .commit_admission(&mut reservation, &fresh, None, true)
+            .expect("a live reservation commits");
+        let (lanes, mut rx) = ExecLanes::detached_as(committed.connection_id);
+        run.bind_lanes(lanes, account.as_str(), Some("new"));
+
+        let fill = |venue_order_id: &str| {
+            vec![VenueMessage::OrderFilled(mogwai_protocol::OrderFilled {
+                client_order_id: "C-1".into(),
+                venue_order_id: venue_order_id.into(),
+                trade_id: "T-1".into(),
+                symbol: mogwai_protocol::Symbol::from("BTCUSDT"),
+                position_id: None,
+                side: Side::Buy,
+                last_qty: Decimal::ONE,
+                last_px: Decimal::from(100),
+                leaves_qty: Decimal::ZERO,
+                commission: Decimal::ZERO,
+                commission_currency: "USDT".into(),
+                liquidity_side: mogwai_protocol::LiquiditySide::Taker,
+                ts_event: 1,
+            })]
+        };
+        let shape = mogwai_protocol::sizing::BookShape {
+            balances: 1,
+            positions: 1,
+            margins: 1,
+            open_orders: 1,
+            closed_orders: 1,
+            recorded_fills: 1,
+        };
+        deliver(&run, &stale, &shape, &fill("V-old"), 1, 0, 1);
+        assert!(
+            rx.held_rx.try_recv().is_err(),
+            "a fill on the discarded ledger reached the successor's connection"
+        );
+        deliver(&run, &fresh, &shape, &fill("V-new"), 1, 0, 1);
+        assert!(
+            rx.held_rx.try_recv().is_ok(),
+            "the successor's own fill must still reach it"
+        );
+    }
+
     /// A venue-originated order's fill reaches only the account whose ledger
-    /// produced it - nobody submitted it, so nothing has claimed it before the
-    /// sweep delivers it.
+    /// produced it - nobody submitted it, and it still reaches its account.
     ///
     /// This was the one deliberate hole in the invisibility property: a
     /// liquidation order the venue mints has no submitting connection, the
-    /// ownership table missed, and the fill broadcast to every lane. Ruled
-    /// closed 2026-08-20. `deliver_produced` is what the sweep's production
-    /// sites call, so this test drives the same fused claim-then-deliver path
-    /// and must not claim by hand - the absence of a hand claim is the case
-    /// under test, and reverting the claim inside `deliver_produced` makes the
-    /// stranger's assertion fail.
+    /// run-wide ownership table this venue kept then missed it, and the fill
+    /// broadcast to every lane. Ruled closed 2026-08-20, and now closed by
+    /// construction: delivery routes by the producing ledger, so a submission
+    /// and a venue-minted order are the same case.
     #[tokio::test(flavor = "current_thread")]
     async fn a_venue_originated_fill_reaches_only_the_account_that_produced_it() {
         let run = crate::run::test_run();
@@ -1454,9 +1502,9 @@ mod tests {
             liquidity_side: mogwai_protocol::LiquiditySide::Taker,
             ts_event: 1,
         })];
-        deliver_produced(
+        deliver(
             &run,
-            "MOGWAI-001",
+            &run.account(&mine_account),
             &mogwai_protocol::sizing::BookShape {
                 balances: 1,
                 positions: 1,
@@ -1478,12 +1526,6 @@ mod tests {
         assert!(
             their_rx.held_rx.try_recv().is_err(),
             "a venue-originated fill must not reach an account it does not concern"
-        );
-        assert_eq!(
-            run.order_owner(&"V-9".into()).as_deref(),
-            Some("MOGWAI-001"),
-            "production must claim the venue-minted order, so later fills and query rows \
-             stay attributed to the account it acted on"
         );
     }
 
@@ -1527,6 +1569,7 @@ mod tests {
         })];
         deliver(
             &run,
+            &run.account(&theirs_account),
             &mogwai_protocol::sizing::BookShape {
                 balances: 1,
                 positions: 1,

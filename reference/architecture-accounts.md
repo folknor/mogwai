@@ -557,13 +557,17 @@ bundle)`. The seeding rules are set out with the run seed below.
 
 ## How an order rests, triggers and fills
 
-Execution output that no command asked for is delivered to the account it
-concerns, not broadcast: a submitting connection claims its order at acceptance,
-and a venue-originated order - a risk or margin liquidation the venue mints - is
-claimed for the account whose ledger produced it. An order absent from that table
-is a bug in whoever built the batch, and the fallback of delivering it everywhere
-with a warning naming the id is the conservative direction to fail in while such
-a bug lives, not the ordinary path. Where the venue mints several such orders at
+Execution output that no command asked for is delivered to the ledger that
+produced it, not broadcast. A sweep batch is one engine pass over one account's
+ledger, so every order it names - a consumer's submission or a risk or margin
+liquidation the venue mints - is that ledger's, and its frames reach only the
+connections committed onto that ledger. Each ledger carries a run-unique id and
+each connection records the one it was admitted onto, so a pass still holding a
+ledger that a reconnect reset or a TTL collection has replaced under the same
+account name reaches that ledger's own connections or nobody, never the
+successor's. There is no run-wide order ownership table and no broadcast
+fallback; a query reply needs no scoping either, since it is read from the
+asking account's own engine. Where the venue mints several such orders at
 once - a margin cascade, a risk flatten, an off-river retirement - it sorts the
 positions by symbol and position id before minting, because the sequence number
 in the `LQ-` or `RISK-` id, the venue order ids behind them, the trade ids and

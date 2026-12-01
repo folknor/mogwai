@@ -609,19 +609,27 @@ classes.
 
 ## Venue and protocol
 
-- **Order attribution races a ledger reset or TTL collection.** Found in the
-  2026-12-01 spar over venue order id uniqueness, which it does not depend on.
-  `discard_account` and `collect_account` retire an account's `order_owners`
-  claims by account name, while the sweeper claims and later resolves
-  ownership in separate calls from an `Arc<Account>` it may hold across the
-  reset. Two interleavings: cleanup deletes a fresh claim between the sweep's
-  `claim_produced_orders` and `deliver`, so the lookup misses and the frame
-  takes the broadcast fallback to every account; or a sweep holding the old
-  ledger claims after cleanup and its frame is delivered by name to the
-  successor ledger's lane. Moving the `retain` under the accounts lock does
-  not close either. The fix is publication that validates the producing
-  ledger's incarnation and selects lanes for it in one synchronized step,
-  with an owner-map miss failing closed for an order frame.
+- **A sweep pass that outlived its ledger still acts on it.** Swept frames are
+  routed by ledger identity, so a pass holding an `Arc<Account>` that a reset
+  or TTL collection replaced cannot reach the successor's lanes. The pass
+  itself still runs, though: `Account::is_frozen` and `is_seated_on` look the
+  account up by name in the registry, so a stale `Arc` borrows the
+  successor's attendance and ride and is swept; and `sole_ledger` is sampled
+  at the top of the pass, so a terminating breach on the retired ledger, or a
+  stale count that missed an account opened mid-pass, calls `Run::complete`
+  and ends a run whose live ledger is healthy. The completion check and its
+  publication need ordering against ledger replacement and account creation
+  in one step; a check followed by a separate `complete` call keeps the
+  window.
+
+- **A socket evicted before it binds trades a detached book.** A connection
+  that commits and pauses before `bind_lanes` can be displaced by a later
+  admission with a different callsign: its record goes, but it had no lanes
+  to close. `begin_reading` then silently finds no record and `bind_lanes`
+  returns the lane id anyway, so the handler resumes and accepts commands -
+  on the discarded ledger after a reset, on the shared one otherwise - while
+  receiving no swept output. Binding should report failure, and a successful
+  bind should gate resuming the ledger and accepting commands.
 
 - **Liquidation close order is lexical over position ids.** The margin
   liquidation, risk flatten and off-river retirement paths sort positions by
@@ -1015,6 +1023,12 @@ classes.
   field nothing consumes" claim outlived its fix twice.
 
 ## Tests and tooling
+
+- **`a_pass_costs_one_walk_per_symbol_not_per_order` is weaker than its
+  name.** It compares only the `drained` counts the pass reports, so an
+  extra checkpoint restore or a second walk per symbol would leave it green.
+  Raised in the spar over mogwai#18. Either it gains an observable for walks
+  and restores, or its name and comment narrow to what it checks.
 
 - **`arrival_screen_layer1_reproduces_the_committed_12a_generated_blocks`
   is red under the gate.** Seed 1's shipped `EventMarkov { switch_rate: 0.1 }`
