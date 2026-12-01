@@ -218,7 +218,11 @@ frontier may trail the cursor serving it and may never lead it: it is set either
 at an order's acceptance or by how far a sweep has walked, both sampled on the
 cursor in front of it. `resume` therefore re-bases exactly the leading frontiers
 on every bind, and leaves trailing ones alone - a trailing frontier names water
-this account is genuinely owed a scan over. Asking the state directly needs no
+this account is genuinely owed a scan over. Only orders on the binding river
+are asked, against that boat's now read under the engine guard: another river
+the live ledger rides may be read by a boat placed earlier, whose frontiers are
+valid ahead of this one's clock, and a now sampled before the guard can read a
+frontier a command or sweep just moved as lying in the future. Asking the state directly needs no
 new identity and closes the case whatever produced it; a placement nonce on the
 boat would instead repair the freeze proxy, and was not taken for that reason.
 
@@ -239,7 +243,22 @@ entry only while its held `Arc` is the hull placed now, and the apply step,
 holding the ledger's engine guard, takes its seat snapshot first and then asks
 whether its hull is wound down (`Boat::is_wound_down`, set under the yard mutex
 at removal). A ride in the snapshot on a hull still placed afterwards is a ride
-on that hull; read in the other order the check proves nothing.
+on that hull; read in the other order the check proves nothing. It matters
+because a replacement hull is not the same clock: it is anchored on its own
+placement instant and starts again at its placement origin.
+
+The same snapshot carries the Freeze boundary across the pass's await. A
+commit that finds the account unattended begins a return: it starts a new
+freeze generation and marks the return pending, and the ledger reads asleep to
+the sweep until the returning connection's resume - off-river retirement and
+the frontier re-base - has run under the engine guard and cleared it. The
+pending return belongs to the account, so a returner evicted before its resume
+hands it to the connection that displaced it, whose commit reads as a return
+too. Apply requires the generation the gather was taken in and a boat the
+gather saw the ledger seated on, so evidence earned before a freeze is never
+booked after the return and a river boarded mid-walk authorizes nothing
+gathered before it. A refused batch is lost, not deferred: the boat's frontier
+has moved.
 
 Every connection-owned engine write - a command, the resume, the handoff
 capture - asks under the engine guard whether its own connection record is

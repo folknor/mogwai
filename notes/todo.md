@@ -602,37 +602,60 @@ classes.
 
 ## Venue and protocol
 
-- **Sweep evidence and the return from a freeze are not bounded by the ride
-  that earned them.** Hull identity and connection authority are closed (the
-  sweep rejects a replaced hull; every connection-owned engine write checks
-  its own record under the guard). What remains is a chain planned in
-  `notes/RIDE-bound-design.md`: (a) the first pass after a return sweeps
-  from the boat's shared `last_swept_ns`, which can predate the return, so
-  funding, settlement and extremes from the frozen interval reach the
-  ledger; (b) a ledger that froze while apply waited for its engine skips a
-  funding or settlement instant it was attended through; (d) the returning
-  resume is decided per connection and run relative to that binder's river
-  and clock: a stalled owing leg retires late and can cancel what another
-  leg placed, an owing leg evicted before binding leaves retirement undone,
-  and `rebase_scans` puts every river on the discharger's clock. The first
-  link of the plan is financial ordering: funding is charged on the position
-  held at apply time, not at the instant, which is wrong within one pass
-  today and blocks every late or early booking.
+- **One ledger's boats do not share a simulated now.** Admission now holds a
+  ledger to one speed and one placement start on every river, but each boat's
+  clock is `delivery_clock(origin, placement wall instant, speed)`, so a
+  river the account boards ten wall seconds after its first reads 1000 sim
+  seconds behind at speed 100, and a hull that winds down and is re-placed
+  starts again at run start. The owner's ruling (2026-12-01) that per-boat
+  clocks never differ for one ledger is therefore not yet true, and against
+  the glossary's Boat entry it also makes hull sharing measurable: a passenger
+  joining a live hull reads its current time, one placing a fresh hull reads
+  run start. Fixing it decides what a late boarder receives - joining the
+  run's now mid-stream rather than replaying from run start - plus a fresh
+  hull's cursor and sweep frontier, and what a named window (anchored at its
+  own start) means for a late joiner. Owner decision first. Once landed, the
+  per-river guards that exist because of the gap (expiry scoped by symbol,
+  the live-bind rebase scoped by symbol, the forward-only policy day, the
+  replaced-hull check in the sweeper) should be re-read; some become
+  redundant. The glossary's Account entry ("one cadence per river") and
+  Served symbol's refusal ground ("a second cadence on a river the account is
+  already riding") still read per river against the account-wide ruling.
 
-- **Peak-equity trailing drawdown misses breaches between two passes.** The
-  sweep judges policy on `PriceExtremes` (one high and one low per span), but
-  the peak-equity floor moves with the running peak, so equity 100, 130, 110,
-  140 under a 15 allowance breaches at 110 while both extremes clear; and
-  `PriceSpan::in_time_order` puts the high first on a shared instant whatever
-  the record order, which can invent a breach. Shipped behaviour today. Closed
-  by the sequencer core observing every print in record order against
-  `Engine::valuation_snapshot` (ruling in `notes/RIDE-bound-design.md`).
+- **Funding and settlement are booked against the post-pass book.** A sweep
+  pass applies its hits first and then funding and settlement at each instant
+  the span crossed, so a position opened after a funding instant inside the
+  pass is charged for it and one closed after it escapes; a command filled
+  while the engine was unlocked for the tape walk does the same with no hit
+  at all, and marking can liquidate before funding applies. The span is the
+  sweep interval (100 simulated ms by default, floored at 5 wall ms, so 500
+  simulated ms at speed 100) and longer when reads fail or the scheduler
+  lags. A fix must recover the position and basis at each obligation's
+  instant with a stated tie order, not merely sort the pass's own hits.
 
-- **GTD expiry is judged on the sweeping hull's clock for every river.**
-  `expire_orders` scopes Day expiry by symbol but tests every GTD order
-  against the swept boat's `to_ns`, so a fast river's pass can expire an
-  order resting on a slower river, or on one the ledger no longer rides.
-  Wants GTD scoped to the swept boat's symbol like Day expiry.
+- **Peak-equity trailing drawdown misses breaches inside a pass.** The sweep
+  judges policy on `PriceExtremes` (one high and one low per span), but the
+  peak-equity floor moves with the running peak: a long seeing 90, 110, 100,
+  120, 119 under an 8 allowance breaches at 100, while the low, the high and
+  the close all clear; and `PriceSpan::in_time_order` puts the high first on
+  a shared instant whatever the record order, which can invent a breach.
+  Earlier prints are also valued against the post-pass book. Closing it means
+  observing every print of the span in record order against the book as it
+  stood at each print.
+
+- **A print after a Day or GTD deadline can fill the order.** The trigger
+  walk carries no expiry deadline and the sweep applies hits before
+  `expire_orders`, so a hit landing after an order's Gtd instant or its
+  session close, inside one pass, fills an order that should already have
+  expired.
+
+- **The first pass after a return reads from the boat's frontier, not the
+  return.** A returned ledger is swept from the boat's `last_swept_ns`,
+  which another ledger kept moving and which can predate the return by up to
+  a pass, so funding, settlement and extremes from the frozen interval's
+  tail reach it. The stale-batch half is closed (freeze generation and the
+  pending return in the registry); this half needs the return instant on the
+  returning river's clock as the evidence floor.
 
 - **A completed run still finishes admissions and can lose its liquidation
   batch.** Completion now stops the accept loop, but an upgrade already past

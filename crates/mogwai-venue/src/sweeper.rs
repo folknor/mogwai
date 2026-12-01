@@ -161,16 +161,15 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
             // and no mark symbols, so it is not applied either: applying it
             // after a return would book a pass against marks never asked for
             // on its behalf.
-            let mut gathered = vec![false; attached_accounts.len()];
-            // The rides each gathered account's inputs were taken under, from
-            // the same guarded snapshot that authorized the gather. Apply
-            // requires the same epoch for its boat: a ledger that left the hull
-            // and boarded it again while this pass walked matches on key, hull
-            // and engine state, and only the epoch says the ride changed. See
-            // `RideEpoch`.
-            let mut gathered_rides: Vec<
-                Vec<(crate::boatyard::BoatKey, crate::registry::RideEpoch)>,
-            > = vec![Vec::new(); attached_accounts.len()];
+            //
+            // Kept as the guarded snapshot that authorized the gather, because
+            // apply asks for the same freeze generation and the same boat: a
+            // ledger that froze and returned while this pass walked, onto a
+            // hull another ledger kept placed, matches on key, hull and order
+            // revisions, and only the generation says the gathered evidence was
+            // earned before the freeze. See `crate::registry::AwakeSeats`.
+            let mut gathered: Vec<Option<crate::registry::AwakeSeats>> =
+                vec![None; attached_accounts.len()];
             for (index, account_state) in attached_accounts.iter().enumerate() {
                 let mut engine = account_state.engine.lock().await;
                 // Attendance and seats re-read under the engine guard, in one
@@ -183,9 +182,9 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                 let Some(seats) = account_state.awake_seats() else {
                     continue;
                 };
-                gathered[index] = true;
-                gathered_rides[index] = seats.clone();
-                let seats: Vec<_> = seats.into_iter().map(|(key, _)| key).collect();
+                let seats_keys = seats.keys.clone();
+                gathered[index] = Some(seats);
+                let seats = seats_keys;
                 // What this account's own cursors are actually reading right
                 // now. Its order outside this set rests on a river no cursor of
                 // its own reads: the sweep decides a scan only for an account
@@ -272,6 +271,13 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     .cloned()
                     .collect();
                 let mut results: Vec<Vec<ScanResult>> = vec![Vec::new(); attached_accounts.len()];
+                // Which accounts this walk owes an answer. One that is owed and
+                // gets none had its scans unexamined, so the pass proves no
+                // instant for its cash; see `cash_cut`.
+                let mut owed = vec![false; attached_accounts.len()];
+                for (owner, _) in &boat_scans {
+                    owed[*owner] = true;
+                }
                 let rivers = Arc::clone(&sweep.rivers);
                 let scans_for_walk: Vec<PendingScan> =
                     boat_scans.iter().map(|(_, scan)| scan.clone()).collect();
@@ -291,6 +297,7 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                 // earliest frontier) yields no result at all for the symbol, so
                 // nothing advances: an unreachable span is not a span
                 // nothing triggered in.
+                let walk_answered = walked.is_some();
                 if let Some(walk) = walked {
                     for ((owner, scan), hit) in boat_scans.into_iter().zip(walk.hits) {
                         results[owner].push(ScanResult {
@@ -556,7 +563,10 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     )]
                 });
                 for (index, account_state) in attached_accounts.iter().enumerate() {
-                    if !gathered[index] || !account_state.is_seated_on(&boat_key) {
+                    let Some(gathered_seats) = gathered[index].as_ref() else {
+                        continue;
+                    };
+                    if !account_state.is_seated_on(&boat_key) {
                         continue;
                     }
                     let mut engine = account_state.engine.lock().await;
@@ -570,34 +580,49 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                     // froze before this guard was held, because the boat's
                     // frontier has already moved past it.
                     //
+                    // The same snapshot must name the freeze generation the
+                    // gather was taken in, and the gather must have seen this
+                    // boat among the ledger's seats: evidence gathered before
+                    // a freeze is not booked after the return, and a river the
+                    // ledger boarded mid-walk authorizes nothing gathered
+                    // before it did. A refused batch books nothing, and the
+                    // boat's frontier has moved, so what the span owed the
+                    // returned ledger is lost with it - the Freeze boundary
+                    // is honoured at pass granularity, never crossed.
+                    //
                     // The hull is checked after the snapshot, and the order
                     // is the proof: the key names a river, a speed and a
                     // placement, not a hull, so the ride the snapshot found
                     // could be on a replacement placed while this pass
-                    // walked. If this hull is still placed after the
-                    // snapshot, the ride is on it. See `Boat::is_wound_down`.
-                    //
-                    // And the ride must be the one the gather was taken
-                    // under. A mismatch drops the whole batch, and what that
-                    // costs is stated: the boat frontier has already moved,
-                    // so an obligation in this span that the new ride earned
-                    // (funding after its return, say) is never booked for it.
-                    // The batch cannot tell that charge from one in the gap or
-                    // a pre-return hit or extreme, so it authorizes none of
-                    // them; a per-ride cursor is what will let the new ride
-                    // resume from its own cut instead.
-                    let gathered_epoch = gathered_rides[index]
-                        .iter()
-                        .find(|(key, _)| *key == boat_key)
-                        .map(|(_, epoch)| *epoch);
+                    // walked. A replacement starts its clock afresh at its
+                    // placement origin, so the old hull's frontier and
+                    // extremes are not its water. If this hull is still
+                    // placed after the snapshot, the ride is on it. See
+                    // `Boat::is_wound_down`.
                     if !account_state.awake_seats().is_some_and(|seats| {
-                        seats
-                            .iter()
-                            .any(|(key, epoch)| *key == boat_key && Some(*epoch) == gathered_epoch)
+                        seats.generation == gathered_seats.generation
+                            && seats.keys.contains(&boat_key)
+                            && gathered_seats.keys.contains(&boat_key)
                     }) || boat.is_wound_down()
                     {
                         continue;
                     }
+                    // How far this account's cash may mature this pass: as
+                    // far as its scans were proven, all of `to_ns` when it had
+                    // none on this boat, and nowhere when they were owed and
+                    // the walk answered nothing - a credit must not become
+                    // buying power ahead of a hit nobody has looked for.
+                    let cash_cut = if owed[index] && !walk_answered {
+                        None
+                    } else {
+                        Some(
+                            results[index]
+                                .iter()
+                                .map(|result| result.scanned_to_ns)
+                                .min()
+                                .map_or(to_ns, |reached| reached.min(to_ns)),
+                        )
+                    };
                     let (events, emitted, originated) = apply_engine_pass_on_clock(
                         &mut engine,
                         &results[index],
@@ -606,6 +631,7 @@ pub(crate) fn spawn_fill_sweeper(sweep: FillSweep) -> tokio::task::JoinHandle<()
                         &extremes,
                         &funding,
                         to_ns,
+                        cash_cut,
                         &symbol_key,
                         &session_closes,
                         boat.sim,
@@ -899,6 +925,13 @@ fn apply_engine_pass(
         // unit tests, which drive settlement and marking rather than the clock.
         &[],
         to_ns,
+        Some(
+            results
+                .iter()
+                .map(|result| result.scanned_to_ns)
+                .min()
+                .map_or(to_ns, |reached| reached.min(to_ns)),
+        ),
         // No ride and no session: these callers drive settlement and marking,
         // and an empty symbol scopes expiry to no order at all.
         "",
@@ -936,6 +969,7 @@ fn apply_engine_pass_on_clock(
     )],
     funding: &[mogwai_engine::FundingObservation],
     to_ns: u64,
+    cash_cut: Option<u64>,
     swept_symbol: &str,
     session_closes: &[u64],
     sim: mogwai_protocol::SimClock,
@@ -952,23 +986,21 @@ fn apply_engine_pass_on_clock(
     // pass's single snapshot reports the freed cash rather than reporting it one
     // pass late.
     //
-    // Only through what the walk proved: a drain budget that stopped the walk
-    // short leaves hits between its reach and `to_ns` unseen, and a credit
-    // maturing there must not become buying power ahead of them. Cash is a
-    // ledger asset released on any authorized ride's clock (the asynchronous
-    // cross-ride model), so this cut bounds the ordering on this ride only.
-    let cash_cut = results
-        .iter()
-        .map(|result| result.scanned_to_ns)
-        .min()
-        .map_or(to_ns, |reached| reached.min(to_ns));
-    let settled_cash = engine.release_settled_cash(cash_cut) | scans_released_cash;
+    // Only through what the walk proved, which the caller decides as
+    // `cash_cut`: a drain budget that stopped the walk short leaves hits
+    // between its reach and `to_ns` unseen, and a credit maturing there must
+    // not become buying power ahead of them; a walk that answered nothing
+    // proves no instant at all.
+    let settled_cash =
+        cash_cut.is_some_and(|cut| engine.release_settled_cash(cut)) | scans_released_cash;
     let marked = engine.mark_over_read(marks, extremes, to_ns);
     // Time-driven expiry, which has nothing to do with triggers: a Gtd limit
     // nothing ever approached must still stop resting at its instant, and a Day
     // order must stop resting when its session closes whether or not the tape
-    // came near it. Only the swept ride's own orders: `to_ns` is that ride's
-    // clock and says nothing about another river this ledger rides.
+    // came near it. Only the swept river's own orders: `to_ns` is this boat's
+    // clock, each boat's clock is anchored on its own placement instant, so it
+    // says nothing about another river this ledger rides, and a Day order's
+    // close is its own instrument's calendar.
     events.extend(engine.expire_orders(to_ns, swept_symbol, session_closes, to_ns));
     // Funding is priced by the observations themselves - each instant carries
     // the standing mark the venue read at it - so its ordering against the
@@ -1165,8 +1197,9 @@ fn deliver(
 /// per-tick walk only for a fixed floor: a peak-equity trailing drawdown can be
 /// breached by an interior print after an earlier spike raised its floor, and
 /// `in_time_order` puts the high first when both extremes share an instant,
-/// whatever the record order. Both are known gaps closed only by the sequencer
-/// observing every print in record order. A spike that opened and closed between two passes now spends
+/// whatever the record order. Both are known gaps; closing them takes observing
+/// every print of the span in record order. A spike that opened and closed
+/// between two passes now spends
 /// drawdown budget, and a collapse that recovered before the pass now breaches,
 /// both of which they did at the venue being modelled.
 ///
@@ -1263,16 +1296,13 @@ fn enforce_policy(
         threshold = %breach.threshold,
         "an account breached its risk policy",
     );
-    // The breach contract until the cross-ride fences land: an account-wide
-    // emergency action at the triggering instant. Every resting order is
-    // cancelled and every position, on any river, departed ones included, is
-    // closed by a reduce-only IOC against its last recorded book. That close
-    // is an attempt bounded by the book's depth, so residual exposure can
-    // survive it. It is not ordered against another ride's obligations that
-    // ride has not yet booked: funding owed on that ride before this instant
-    // is later charged on the post-flatten quantity. A terminating verdict
-    // still completes a sole-account run after the attempt, residual or not,
-    // since a terminated ledger is locked forever and nothing could act on it.
+    // The breach contract: an account-wide emergency action at the triggering
+    // instant. Every resting order is cancelled and every position, on any
+    // river, is closed by a reduce-only IOC against its last recorded book.
+    // That close is an attempt bounded by the book's depth, so residual
+    // exposure can survive it. A terminating verdict still completes a
+    // sole-account run after the attempt, residual or not, since a terminated
+    // ledger is locked forever and nothing could act on it.
     let flattened = engine.liquidate_all(to_ns);
     let terminating = breach.action == mogwai_protocol::risk::BreachAction::Terminate;
     let mut added = flattened.events.len();
@@ -1374,6 +1404,17 @@ mod tests {
             .bind_lanes(lanes, "MOGWAI-001", None)
             .expect("a committed connection binds");
         let account = run.account(&id);
+        let symbol = mogwai_protocol::Symbol::from(run.default_symbol.as_ref());
+        drop(
+            run.resume(
+                &account,
+                &symbol,
+                crate::run::at(1),
+                conn.resumed_from_freeze,
+                conn.connection_id,
+            )
+            .await,
+        );
         assert!(
             account.awake_seats().is_some(),
             "a reading connection must leave the ledger awake, or the assertion below proves nothing"
@@ -1422,7 +1463,7 @@ mod tests {
             run.resume(
                 &first,
                 &symbol,
-                1,
+                crate::run::at(1),
                 mine_conn.resumed_from_freeze,
                 mine_conn.connection_id,
             )
@@ -1432,7 +1473,7 @@ mod tests {
             run.resume(
                 &second,
                 &symbol,
-                1,
+                crate::run::at(1),
                 theirs_conn.resumed_from_freeze,
                 theirs_conn.connection_id,
             )
@@ -2610,6 +2651,7 @@ mod tests {
                 index_mark: None,
             }],
             FUNDING,
+            Some(FUNDING),
             "BTCUSDT.P",
             &[],
             mogwai_protocol::SimClock::identity(),

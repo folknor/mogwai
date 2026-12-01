@@ -141,8 +141,8 @@ no frame ahead of it and was always exact.
 One refusal reads as if it belonged on that list and does not: the venue's
 second-cadence refusal, an HTTP 400 at the upgrade whose body ends `a ledger
 carries one cadence`. It is conditional. Per `docs/accounts.md` the rule holds
-while any of the account's passengers is riding that river and lifts once the
-last leaves, and the passenger holding it need not be this client's - any
+while any of the account's passengers is riding, on any river, and lifts once
+the last leaves, and the passenger holding it need not be this client's - any
 process naming the same account id may be the incumbent. So the client keeps
 dialling, and it writes its own `warn` line rather than a generic dial failure,
 because a silent backoff loop against a cadence conflict looks exactly like a

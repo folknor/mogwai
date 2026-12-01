@@ -2227,10 +2227,10 @@ async fn a_departing_socket_freezes_its_account_into_collection() {
 ///
 /// Two unnamed sockets share the default account, so closing one leaves the
 /// account attached and never freezes it. If the departed passenger's ride
-/// survived, a reconnect on that river at a new cadence would be refused
-/// against a cadence nobody is riding - and, because a boat key is just
-/// (river, speed), the ledger would be handed the next boat placed there
-/// whether or not it ever boarded.
+/// survived, the ledger would stay seated on a boat nobody of its own reads -
+/// and, because a boat key is just (river, speed), it would be handed the next
+/// boat placed there whether or not it ever boarded. The seat rows of the
+/// account snapshot are the ledger's rides, so the ride ending is read there.
 #[tokio::test]
 #[ignore = "binds a loopback listener"]
 async fn a_ride_ends_with_its_passenger_while_the_account_stays() {
@@ -2246,30 +2246,34 @@ async fn a_ride_ends_with_its_passenger_while_the_account_stays() {
         tokio_tungstenite::connect_async(format!("{}&speed=2", venue.ws_url_for(&venue.symbol)))
             .await
             .expect("board the river being tested");
+    let base = venue.http_base();
+    let deadline = common::deadline(Duration::from_secs(10));
+    while !sweep_symbols(&base, "").contains(&venue.symbol) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the boarding never seated the account on its river"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(leaving);
 
     // Poll: the close is asynchronous, and the ride ends as the
     // passenger unwinds rather than as the consumer's socket drops.
     let deadline = common::deadline(Duration::from_secs(10));
     loop {
-        let reconnect = tokio_tungstenite::connect_async(format!(
-            "{}&speed=3",
-            venue.ws_url_for(&venue.symbol)
-        ))
-        .await;
-        match reconnect {
-            Ok((socket, _)) => {
-                drop(socket);
-                return;
-            }
-            Err(error) => {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "the ended ride still refuses a new cadence: {error}"
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        let seats = sweep_symbols(&base, "");
+        if !seats.contains(&venue.symbol) {
+            assert!(
+                seats.iter().any(|symbol| symbol == "MNQ"),
+                "the holder's ride ended too: {seats:?}"
+            );
+            return;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ended ride still seats the account: {seats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

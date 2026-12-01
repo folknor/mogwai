@@ -218,89 +218,7 @@ pub fn scan_triggers(
     to_ns: u64,
     budget: usize,
 ) -> Walk {
-    walk_triggers(source, scans, to_ns, budget, TriggerWalk::Batch)
-}
-
-/// Read through the first complete instant carrying a hit, or through the
-/// proven prefix of the requested cut when no hit was found.
-///
-/// Position the source just after the earliest scan frontier and supply the
-/// standing book at that frontier, if one exists. A hit at an unfinished
-/// instant is discarded. A clean end proves the cut when no predicate hit.
-#[must_use]
-pub fn scan_first_hit_instant(
-    source: &mut dyn RiverSource,
-    scans: &[TriggerScan],
-    to_ns: u64,
-    budget: usize,
-    standing_book: Option<BookState>,
-) -> Walk {
-    walk_triggers(
-        source,
-        scans,
-        to_ns,
-        budget,
-        TriggerWalk::FirstInstant(standing_book),
-    )
-}
-
-/// Read through the first hit or the first complete instant at which the
-/// observer requests a stop. The observer receives prints in tape order and
-/// the closing book, including on walks without trigger scans. The caller
-/// positions the source after `from_ns` and owns the observer's scratch state.
-#[must_use]
-pub fn scan_observed_instants(
-    source: &mut dyn RiverSource,
-    scans: &[TriggerScan],
-    from_ns: u64,
-    to_ns: u64,
-    budget: usize,
-    standing_book: Option<BookState>,
-    mut observe: impl FnMut(u64, &[Decimal], Option<BookState>) -> bool,
-) -> Walk {
-    walk_triggers(
-        source,
-        scans,
-        to_ns,
-        budget,
-        TriggerWalk::Observed {
-            from_ns,
-            standing_book,
-            observe: &mut observe,
-        },
-    )
-}
-
-type ObserveInstant<'a> = &'a mut dyn FnMut(u64, &[Decimal], Option<BookState>) -> bool;
-
-enum TriggerWalk<'a> {
-    Batch,
-    FirstInstant(Option<BookState>),
-    Observed {
-        from_ns: u64,
-        standing_book: Option<BookState>,
-        observe: ObserveInstant<'a>,
-    },
-}
-
-fn walk_triggers(
-    source: &mut dyn RiverSource,
-    scans: &[TriggerScan],
-    to_ns: u64,
-    budget: usize,
-    mode: TriggerWalk<'_>,
-) -> Walk {
-    let first_instant = !matches!(mode, TriggerWalk::Batch);
-    let (from, standing_book, mut observe) = match mode {
-        TriggerWalk::Batch => (None, None, None),
-        TriggerWalk::FirstInstant(book) => (None, book, None),
-        TriggerWalk::Observed {
-            from_ns,
-            standing_book,
-            observe,
-        } => (Some(from_ns), standing_book, Some(observe)),
-    };
-    let Some(earliest) = from.or_else(|| scans.iter().map(|scan| scan.from_ns).min()) else {
+    let Some(earliest) = scans.iter().map(|scan| scan.from_ns).min() else {
         // The one place in either walk where `reached_ns` is asserted rather
         // than proved, and it is sound only because of what a frontier means
         // here. It is not a claim that the tape up to `to_ns` was read; it is a
@@ -353,22 +271,7 @@ fn walk_triggers(
     let mut drained = 0;
     let mut proved_past = false;
     let mut fault = None;
-    let mut last_quote = None;
-    let mut found_hit = false;
-    let observed = observe.is_some();
-    let mut prints = Vec::new();
-    let mut observe_complete =
-        |ts, prints: &mut Vec<Decimal>, quote: Option<QuoteRec>, scale: &RecordScale| {
-            let stop = observe.as_mut().is_some_and(|observe| {
-                let book = quote
-                    .as_ref()
-                    .map(|quote| BookState::from_quote(scale, quote))
-                    .or(standing_book);
-                observe(ts, prints, book)
-            });
-            prints.clear();
-            stop
-        };
+    let mut last_book: Option<QuoteRec> = None;
     let mut overfull_ns = None;
     // The budget is soft at an instant and hard only between instants: once it
     // is spent the walk still finishes the instant it is inside, so `reached_ns`
@@ -384,37 +287,23 @@ fn walk_triggers(
             if fault.is_none() {
                 // The river ended, so its final instant carries nothing
                 // further and is itself fully drained.
-                let mut stop = false;
                 if let Some(previous) = last_ts {
                     reached_ns = reached_ns.max(previous);
-                    stop = observe_complete(previous, &mut prints, last_quote, source.scale());
-                }
-                if first_instant && !found_hit && !stop {
-                    reached_ns = to_ns;
                 }
                 proved_past = true;
             }
             break;
         };
         drained += 1;
-        if let Some(previous) = last_ts
-            && record.ts() > previous
-        {
-            if observe_complete(previous, &mut prints, last_quote, source.scale())
-                || (first_instant && found_hit)
-            {
-                reached_ns = previous;
-                proved_past = true;
-                break;
-            }
-            reached_ns = reached_ns.max(previous);
-        }
         if record.ts() > to_ns {
             reached_ns = to_ns;
             proved_past = true;
             break;
         }
         if last_ts != Some(record.ts()) {
+            if let Some(previous) = last_ts {
+                reached_ns = reached_ns.max(previous);
+            }
             if drained > budget {
                 // The budget is spent and this record opens a new instant, so
                 // the previous one is complete and the walk stops on it. The
@@ -431,14 +320,11 @@ fn walk_triggers(
         }
         let trade = match record {
             Record::Quote(quote) => {
-                last_quote = Some(quote);
+                last_book = Some(quote);
                 continue;
             }
             Record::Trade(trade) => trade,
         };
-        if observed {
-            prints.push(source.scale().price(trade.px));
-        }
         let px = i128::from(trade.px);
         let any_price_can_hit = lt_max.is_some_and(|t| px < t)
             || le_max.is_some_and(|t| px <= t)
@@ -459,23 +345,18 @@ fn walk_triggers(
                 // The ladder is left unresolved: this walk knows the
                 // river, not the preset. The venue fills it in from the
                 // resolved profile before the engine sees the walk.
-                found_hit = true;
                 *hit = Some(Hit {
                     ts_ns: trade.ts,
                     seq: drained as u64,
                     px: scale.price(trade.px),
-                    book: last_quote
-                        .as_ref()
-                        .map_or(standing_book, |quote| {
-                            Some(BookState::from_quote(scale, quote))
-                        })
-                        .map(|book| {
-                            HitBook::unresolved(book.bid_px, book.ask_px, book.bid_sz, book.ask_sz)
-                        }),
+                    book: last_book.map(|quote| {
+                        let book = BookState::from_quote(scale, &quote);
+                        HitBook::unresolved(book.bid_px, book.ask_px, book.bid_sz, book.ask_sz)
+                    }),
                 });
             }
         }
-        if !first_instant && hits.iter().all(Option::is_some) {
+        if hits.iter().all(Option::is_some) {
             // Every scan is answered, so the walk stops here - but the
             // frontier it reports is still only what it proved, which is the
             // last instant it saw past. Reporting this print's own timestamp
@@ -506,13 +387,6 @@ fn walk_triggers(
         // coincident prints were never read, so it is no evidence at all.
         for hit in &mut hits {
             if hit.as_ref().is_some_and(|hit| hit.ts_ns >= instant) {
-                *hit = None;
-            }
-        }
-    }
-    if first_instant && fault.is_some() {
-        for hit in &mut hits {
-            if hit.as_ref().is_some_and(|hit| hit.ts_ns > reached_ns) {
                 *hit = None;
             }
         }
@@ -1134,93 +1008,6 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn first_hit_walk_finishes_the_instant_and_uses_the_restart_book() {
-        let mut earlier = river(vec![quote(1, 98, 101)]);
-        let standing = book_reading(&mut earlier, 1, 10).unwrap();
-        let mut source = river(vec![trade(2, 99), trade(2, 103), trade(3, 105)]);
-        let scans = [
-            scan(Side::Buy, 100, 1),
-            scan(Side::Sell, 102, 1),
-            scan(Side::Sell, 104, 1),
-        ];
-        let walk = scan_first_hit_instant(&mut source, &scans, 3, 1, Some(standing));
-        assert_eq!((walk.reached_ns, walk.drained), (2, 3));
-        let first = walk.hits[0].as_ref().unwrap();
-        let second = walk.hits[1].as_ref().unwrap();
-        assert_eq!((first.seq, second.seq), (1, 2));
-        assert!(walk.hits[2].is_none());
-        assert_eq!(
-            first.book.as_ref().map(|book| book.ask_px),
-            Some(Decimal::from(101)),
-            "the first print after restart uses the standing quote"
-        );
-
-        let mut source = river(vec![trade(2, 99), trade(2, 103), trade(3, 105)]);
-        let walk = scan_first_hit_instant(&mut source, &scans, 3, 10, Some(standing));
-        assert_eq!(walk.reached_ns, 2, "the first hit bounds the proven cut");
-        assert!(walk.hits[2].is_none(), "a later instant must be re-walked");
-    }
-
-    #[test]
-    fn first_hit_walk_discards_a_hit_at_the_faulted_instant() {
-        let mut source = Faulting(river(vec![trade(2, 105), trade(3, 99)]));
-        let walk = scan_first_hit_instant(&mut source, &[scan(Side::Buy, 100, 1)], 4, 10, None);
-        assert_eq!(
-            (walk.reached_ns, walk.fault),
-            (2, Some(TickFault::Injected))
-        );
-        assert!(
-            walk.hits[0].is_none(),
-            "a fault left the hit instant unfinished"
-        );
-    }
-
-    #[test]
-    fn observed_walk_bounds_policy_evidence_at_a_complete_instant_without_scans() {
-        let records = vec![
-            trade(2, 130),
-            trade(3, 110),
-            trade(3, 120),
-            quote(3, 118, 122),
-            trade(4, 140),
-        ];
-        for budget in [2, 10] {
-            let mut source = river(records.clone());
-            let mut seen = Vec::new();
-            let walk =
-                scan_observed_instants(&mut source, &[], 1, 4, budget, None, |ts, prints, book| {
-                    seen.push((ts, prints.to_vec(), book.map(|book| book.ask_px)));
-                    ts == 3
-                });
-            assert_eq!(
-                seen,
-                vec![
-                    (2, vec![Decimal::from(130)], None),
-                    (
-                        3,
-                        vec![Decimal::from(110), Decimal::from(120)],
-                        Some(Decimal::from(122))
-                    ),
-                ],
-                "the observer gets the full instant in record order, without lookahead"
-            );
-            assert_eq!((walk.reached_ns, walk.drained), (3, 5));
-        }
-
-        let mut source = Faulting(river(records[..3].to_vec()));
-        let mut seen = Vec::new();
-        let walk = scan_observed_instants(&mut source, &[], 1, 4, 10, None, |ts, _, _| {
-            seen.push(ts);
-            false
-        });
-        assert_eq!(seen, vec![2], "the faulted instant is never delivered");
-        assert_eq!(
-            (walk.reached_ns, walk.fault),
-            (2, Some(TickFault::Injected))
-        );
-    }
-
     #[test]
     fn walk_over_an_empty_scan_list_pulls_nothing() {
         let mut source = river(vec![trade(1, 100)]);

@@ -232,9 +232,11 @@ order stops resting at its instant whether or not the tape came near it, and a
 Day order stops when its own instrument's session closes, at a close the
 calendar enumerates inside the span the sweeper swept (every open-to-shut
 transition, so a close and reopen inside one span still counts) and only if the
-order was accepted before that close. Expiry is judged per ride: a pass expires
-only orders on its own river's instrument, against that ride's clock, because a
-ledger riding several rivers at different speeds has no one now. An instrument with no calendar supplies no such instant, so a day order on
+order was accepted before that close. Expiry is judged per river: a pass
+expires only orders on its own river's instrument, against that boat's clock,
+because each boat's clock is anchored on the wall instant it was placed, so
+one ledger's rivers can read different simulated nows even at its one speed.
+An instrument with no calendar supplies no such instant, so a day order on
 a 24/7 symbol rests like a Gtc - the honest answer, since inventing midnight UTC
 would expire orders at a time that market has never heard of.
 
@@ -656,10 +658,7 @@ volatility estimator yields a zero offset, not a perfect taking fill. A taking
 submit without a book is rejected as `no market data available`; a triggered
 order without its hit-instant book is canceled with the same diagnostic.
 Sweep marks and settlement prices are separate exact-instant last-print reads;
-the coarse band cache never supplies unrealized P&L. The engine can book
-variation margin and reset position basis separately from settlement
-maintenance. The sweep currently runs those phases together at each settlement
-instant, using the book read at that instant for any resulting liquidation.
+the coarse band cache never supplies unrealized P&L.
 A conditional (`StopMarket`/`StopLimit`) rests untriggered until the
 same sweep walks a print that touches its stop price - the mirror-image
 predicate, since a stop holds no queue position and every real venue fires one

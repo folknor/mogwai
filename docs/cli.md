@@ -55,10 +55,10 @@ exactly `end - start` and closes normally. The end is absolute: a leg that
 joined its pair's placement partway through waits only the remainder, so it
 closes at the same instant and reports a shorter `elapsed_ns` than it declared.
 
-An account holds one placement per river. A second socket of one account on a
-river it already rides, asking for different bounds or for the run's shared
-origin, is refused with `a ledger rides one placement` for the same reason a
-second cadence is refused: one book cannot be judged on two clocks.
+An account holds one placement. A second socket of one account, on any river,
+asking for a different window start or for the run's shared origin, is refused
+with `a ledger rides one placement` for the same reason a second cadence is
+refused: one book cannot be judged on two clocks.
 
 `GET /instruments` reports the configured shapes plus every river materialized
 so far. A socket bind or history poll materializes a river and grows the list.
@@ -357,7 +357,7 @@ monotonic `completed` count. The
 count advances only after the whole pass over that boat finishes, so an operator
 or a test can wait for engine work - a fill walk, a settlement, a funding charge
 - rather than infer it from elapsed wall or simulated time. There is no cadence
-field because one ledger carries one cadence per river, so the symbol already
+field because one ledger carries one cadence, so the symbol already
 names the seat. An account seated nowhere reports an empty list.
 
 A port identifies nothing over time. It is ephemeral, and this venue frees it

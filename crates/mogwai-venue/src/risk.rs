@@ -25,10 +25,10 @@
 //! contribution is two comparisons per tick. They do not for a peak-equity
 //! trailing drawdown: its floor rises with the running peak, so an interior
 //! print that is neither extreme can breach a floor raised earlier in the same
-//! span. That is a known gap until the sequencer observes every print in
-//! record order; see `crate::extremes`.
+//! span. That is a known gap, closed only by observing every print of the span
+//! in record order; see `crate::extremes`.
 //!
-//! That is exact for an account on one river. An account rides as many rivers as
+//! That is exact, for a fixed floor, for an account on one river. An account rides as many rivers as
 //! its passengers have boarded, and the sweeper judges its policy once per due
 //! boat, so the span in hand covers that boat's river and every other symbol the
 //! account holds is valued at its last mark. Equity is then a sum whose extreme
@@ -181,12 +181,13 @@ impl RiskLedger {
         // locked one still ratchets and crosses its reset below.
         self.last_equity = equity;
         let today = day_index(now_ns, self.policy.reset_minute_utc);
-        // Forward only. An account rides several rivers whose clocks differ, so
-        // a slow ride's print can carry an older day than the ledger has
-        // already observed. Crossing on inequality rolled the period backward
-        // and lifted a daily lock on evidence older than the breach. An older
-        // reading is folded into the current period instead; the single
-        // policy clock across rides is still owed by the cross-ride fences.
+        // Forward only. Readings do not arrive in simulated-time order: each
+        // river's boat is swept on its own schedule and anchored on its own
+        // placement instant, so a pass on one river can offer an extreme older
+        // than the close another river's pass has already observed. Crossing
+        // on inequality rolled the period backward and lifted a daily lock on
+        // evidence older than the breach. An older reading is folded into the
+        // current period instead.
         if today > self.day_index {
             self.day_index = today;
             self.day_open_equity = equity;
@@ -522,7 +523,8 @@ mod tests {
         );
     }
 
-    /// A slow ride's reading from an earlier day must not roll the period back
+    /// A reading from an earlier day, offered by another river's pass, must not
+    /// roll the period back
     /// and lift a lock the current day earned.
     #[test]
     fn an_older_days_reading_does_not_lift_a_daily_lock() {

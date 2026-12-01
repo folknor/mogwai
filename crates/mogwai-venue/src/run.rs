@@ -190,12 +190,10 @@ impl Account {
             .is_frozen(self.account_id.as_str(), self.ledger)
     }
 
-    /// The boats this ledger rides with each ride's epoch, or `None` while it
-    /// is frozen, from one registry snapshot. See
-    /// `ConnectionRegistry::awake_seats`.
-    pub(crate) fn awake_seats(
-        &self,
-    ) -> Option<Vec<(crate::boatyard::BoatKey, crate::registry::RideEpoch)>> {
+    /// The boats this ledger rides and its freeze generation, or `None` while
+    /// it is frozen or its return is unfinished, from one registry snapshot.
+    /// See `ConnectionRegistry::awake_seats`.
+    pub(crate) fn awake_seats(&self) -> Option<crate::registry::AwakeSeats> {
         self.registry
             .awake_seats(self.account_id.as_str(), self.ledger)
     }
@@ -1916,7 +1914,7 @@ impl Run {
         &self,
         account_state: &Account,
         symbol: &mogwai_protocol::Symbol,
-        now_ns: u64,
+        boat_sim: mogwai_protocol::SimClock,
         returning: bool,
         connection_id: u64,
     ) -> Vec<mogwai_protocol::VenueMessage> {
@@ -1924,6 +1922,11 @@ impl Run {
         // binding connection still holds its record: one displaced or torn down
         // while it waited for the engine does nothing, the same authority rule
         // the command path follows. See `Account::holds_connection`.
+        //
+        // The binding boat's now is read under that guard too, never before
+        // it: a command or a sweep can advance a frontier on this very boat
+        // while the bind waits for the engine, and a now sampled earlier would
+        // read that valid frontier as lying in the future and rewind it.
         if !returning {
             // Not a first bind, necessarily. An eviction-reconnect lands here
             // too: the newcomer is counted onto the account before the incumbent
@@ -1936,7 +1939,13 @@ impl Run {
             if !account_state.holds_connection(connection_id) {
                 return Vec::new();
             }
-            let rebased = engine.rebase_future_scans(now_ns);
+            let now_ns = crate::config::sim_now_ns(boat_sim);
+            // Only the binding river's orders: this boat's now is a fact about
+            // this river's cursor and none other. Boats are anchored on their
+            // own placement instant, so another river this live ledger rides
+            // can be ahead of this one at the same speed, and its frontiers are
+            // valid where they stand.
+            let rebased = engine.rebase_future_scans(symbol, now_ns);
             if rebased > 0 {
                 tracing::debug!(
                     account = account_state.account_id.as_str(),
@@ -1952,8 +1961,17 @@ impl Run {
         if !account_state.holds_connection(connection_id) {
             return Vec::new();
         }
+        let now_ns = crate::config::sim_now_ns(boat_sim);
         let events = engine.retire_off_river(symbol, now_ns);
         engine.rebase_scans(now_ns);
+        // Still under the engine guard, so no sweep can act on the book between
+        // the retirement and the ledger waking: see
+        // `crate::registry::AwakeSeats` and the account's pending return.
+        self.registry.finish_return(
+            account_state.account_id.as_str(),
+            account_state.ledger,
+            connection_id,
+        );
         events
     }
 
@@ -2485,6 +2503,17 @@ pub(crate) fn test_run() -> Arc<Run> {
 
 /// Admit a connection through the real reserve-and-commit path, for tests in
 /// sibling modules. Out here for the same reason `test_run` is.
+/// A clock that reads `ns` at every wall instant before the end of time, so a
+/// test can hand `resume` the now it means.
+#[cfg(test)]
+pub(crate) fn at(ns: u64) -> mogwai_protocol::SimClock {
+    mogwai_protocol::SimClock {
+        sim_epoch_ns: ns,
+        wall_anchor_ns: u64::MAX,
+        speed: 1.0,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn admit_for_test(
     run: &Arc<Run>,
@@ -3135,6 +3164,18 @@ pub(crate) mod tests {
         let incumbent_id = run
             .bind_lanes(lanes, account.as_str(), Some("alpha"))
             .expect("a committed connection binds");
+        // The incumbent's own bind finishes the account's first return, as the
+        // socket handler's resume does, so the newcomer below is a second
+        // connection of a live ledger rather than the heir of an unfinished
+        // return.
+        run.resume(
+            &account_state,
+            &symbol,
+            at(0),
+            incumbent.resumed_from_freeze,
+            incumbent.connection_id,
+        )
+        .await;
 
         // A limit far below the tape, so it rests rather than filling: the
         // frontier only exists on an order the sweeper still has to judge.
@@ -3215,7 +3256,7 @@ pub(crate) mod tests {
             .resume(
                 &account_state,
                 &symbol,
-                resumed_ns,
+                at(resumed_ns),
                 false,
                 incumbent.connection_id,
             )
@@ -3234,7 +3275,7 @@ pub(crate) mod tests {
             .resume(
                 &account_state,
                 &symbol,
-                resumed_ns,
+                at(resumed_ns),
                 newcomer.resumed_from_freeze,
                 newcomer.connection_id,
             )

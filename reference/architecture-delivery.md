@@ -32,15 +32,20 @@ window's end: the end is each passenger's own delivery cutoff, enforced by
 the writer that owns its socket, exactly as a duration is - the hull runs
 unbounded and winds down when its last ticket drops. An unserved speed is a
 second cursor on the same water, not a refusal: speed mutates no generated
-value. One ledger still carries one clock per river, and a clock is its rate
-and its epoch together. Two sockets on the default account may ride two
-rivers, but on a river that account is already riding, a second speed is
-refused as a cadence conflict and a second placement epoch - a named window
-at a different start, or the run's shared origin against a named one - is
-refused as a placement conflict, because either would be two clocks judging
-one book. Two named rides sharing a start and differing on the end are one
-clock and coexist. Admission decides both from the seat, before any boat is
-placed, comparing exactly what the boatyard keys on. The account counts its passengers per boat, and the
+value. One ledger still carries one cadence, on every river it rides, and one
+placement epoch. Two sockets on the default account may ride two rivers, but
+at one speed: a second speed on any river is refused as a cadence conflict,
+and a second placement epoch - a named window at a different start, or the
+run's shared origin against a named one - is refused as a placement conflict,
+because either would be two clocks judging one book. Two named rides sharing a
+start and differing on the end are one clock and coexist. Admission decides
+both from the seat, before any boat is placed, comparing exactly what the
+boatyard keys on. Equal parameters do not yet give a ledger one simulated now:
+each boat's clock is anchored on the wall instant it was placed, so a river
+the ledger boards later reads behind one it boarded earlier, by the wall gap
+times the speed. That gap is owed, and the code that depends on it is scoped
+per river rather than built around it: expiry, the live-bind frontier rebase
+and the policy day all read a river's own clock or refuse to run backwards. The account counts its passengers per boat, and the
 count falls when a passenger ends rather than when the account freezes: an
 account riding two rivers never freezes on losing one socket, and a boat key
 carries no connection identity, so a ride left behind would be
@@ -234,5 +239,5 @@ and deliberately not on `/health`: `/health` answers without an identity, so a
 per-boat list there is an anonymous boat-discovery surface enumerating every
 other account's symbols and cadences, which is what `/clock` was cut back to
 remove. The account-scoped row carries no speed, because one ledger carries one
-cadence per river and the symbol therefore names the seat on its own.
+cadence and the symbol therefore names the seat on its own.
 

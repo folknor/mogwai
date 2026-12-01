@@ -442,9 +442,10 @@ async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Respons
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "account {account} is already seated on {symbol} at speed {held_speed}; \
-                     {marker}",
+                    "account {account} is already seated on {held_symbol} at speed \
+                     {held_speed}; {marker}",
                     account = account_id.as_str(),
+                    held_symbol = held.river.symbol(),
                     held_speed = held.speed(),
                     marker = mogwai_protocol::control::CADENCE_CONFLICT_MARKER,
                 ),
@@ -463,9 +464,10 @@ async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Respons
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "account {account} is already seated on {symbol} from {held_placement}; \
-                     {marker}",
+                    "account {account} is already seated on {held_symbol} from \
+                     {held_placement}; {marker}",
                     account = account_id.as_str(),
+                    held_symbol = held.river.symbol(),
                     marker = mogwai_protocol::control::PLACEMENT_CONFLICT_MARKER,
                 ),
             )
@@ -1550,7 +1552,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, mut passenger: Passen
         .resume(
             &passenger.account_state,
             &passenger.symbol,
-            crate::config::sim_now_ns(boat_sim),
+            boat_sim,
             passenger.resumed_from_freeze,
             lane_id,
         )

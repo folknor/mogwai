@@ -31,9 +31,8 @@
 //! them. They do not carry it for a peak-equity trailing drawdown, whose floor
 //! moves with the running peak: equity 100, 130, 110, 140 under a 15 allowance
 //! breaches at 110, while the span keeps only 100 and 140 and both clear. That
-//! is a known defect of this channel as a policy input; its replacement is the
-//! sequencer walk observing every print in record order against
-//! `mogwai_engine::ValuationSnapshot`, which retires this channel from policy.
+//! is a known defect of this channel as a policy input, and only observing
+//! every print of the span in record order closes it.
 //!
 //! The bound, since an account rides as many rivers as its passengers have
 //! boarded. The sweeper judges a policy once per due boat, and the span it holds

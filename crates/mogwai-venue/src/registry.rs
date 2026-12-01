@@ -119,32 +119,26 @@ use crate::source::RiverKey;
 /// in phase one: the river is resolved from the request and the speed is
 /// quantized from it, so neither waits on a placement.
 ///
-/// One ledger, one cadence, per river. Two sockets of one account may ride two
-/// rivers at two speeds - a supported shape, and what the default account's
-/// two-symbol case rests on - but two speeds of one river would judge one book
-/// on two clocks.
-///
-/// Per river and not account-wide, ruled by the owner 2026-08-23, and the
-/// tempting argument against it is recorded here because it is a good one and
-/// will be made again. A ledger's balances, settled cash, daily resets and
-/// peak-equity ratchet are all functions of simulated time, so an account
-/// reading two rivers at two cadences does drift. That is not a reason to
-/// widen this predicate. Across different symbols the drift is staleness
-/// bounded by the mark cadence and nothing is ambiguous, because each position
-/// is marked from its own river; the one genuinely ambiguous shape is two
-/// rivers wearing one symbol, which is allowed, is not a cadence question at
-/// all, and is stated on `Engine::last_marks` where it actually bites.
-/// Comparing cadence across rivers here would refuse a working topology to
-/// paper over neither of those.
+/// One ledger, one cadence, on every river it rides. Two sockets of one
+/// account may ride two rivers - the default account's two-symbol case rests
+/// on that - but at one speed, because a ledger's balances, settled cash,
+/// daily resets and peak-equity ratchet are all functions of simulated time
+/// and one book judged on two rates has no one now. Account-wide by the
+/// owner's ruling of 2026-12-01, which superseded the per-river ruling of
+/// 2026-08-23.
 ///
 /// The seat carries the placement start for the same reason it carries the
 /// speed, and the two are one rule rather than two. What a ledger cannot hold
-/// two of is a clock, and a clock on one river is its epoch and its rate
-/// together: the speed is the rate, and a named window's start is the epoch,
-/// because a named placement anchors its boat's sim clock at the window's
-/// start instead of the run's origin. Admitting a second speed and admitting a
-/// second epoch both end with one book swept and commanded from two simulated
-/// nows. The window's end is deliberately not here: it never enters the
+/// two of is a clock, and a clock is its epoch and its rate together: the
+/// speed is the rate, and a named window's start is the epoch, because a named
+/// placement anchors its boat's sim clock at the window's start instead of the
+/// run's origin.
+///
+/// What this compares is admission parameters, and that is all it can promise.
+/// Each boat's clock is anchored on the wall instant it was placed, so two
+/// boats at one speed and one epoch placed at different moments still read
+/// different simulated nows; equal parameters are necessary for one clock per
+/// ledger and not sufficient. The window's end is deliberately not here: it never enters the
 /// clock - it is each passenger's own delivery cutoff, exactly as a duration
 /// is - so two named rides sharing a start and differing on the end are one
 /// clock and coexist. `None` is the run's shared placement, and is one value
@@ -197,32 +191,24 @@ struct ConnectionRecord {
     /// the first to close cannot take the ride away from the second, and there
     /// is no separate release to forget.
     ride: Option<BoatKey>,
-    /// Which ride of this ledger on `ride` the record belongs to. See
-    /// [`RideEpoch`]. Meaningless while `ride` is `None`.
-    epoch: RideEpoch,
     lanes: Option<ExecLanes>,
 }
 
-/// One continuous ride of one ledger on one boat key.
+/// What the sweep may act on for one ledger, from one registry snapshot: the
+/// boats it rides and the freeze generation it is awake in.
 ///
-/// The key, the hull's liveness and the ledger's own state cannot say whether
-/// the ride that authorized some prepared evidence is the ride present now: a
-/// ledger whose last connection on a hull leaves can board the same live hull
-/// again (another ledger keeping it placed) while a sweep walks, and every one
-/// of those still matches at apply. The epoch is what changes.
-///
-/// Minted from a registry-wide counter when a commit leaves a (ledger, key)
-/// pair held that no record held before the transaction, shared by every
-/// record on the pair, and ended when the last of them is removed. A commit
-/// that evicts the incumbent and installs its successor on the same pair keeps
-/// it: the continuity lease means the ledger was never unattended there. A
-/// reset is a new ledger, so it rides under a new epoch even on the same key.
-///
-/// Read under the engine guard with the rest of `awake_seats`, which keeps the
-/// point-in-time registry snapshot the linearization point for a ride-local
-/// write: a release before it refuses, one after it is ordered after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct RideEpoch(u64);
+/// The generation is the Freeze rule made checkable across an await. A sweep
+/// gathers a ledger's scans under its engine guard, walks the tape with the
+/// guard released, and applies under the guard again. If the ledger froze and
+/// returned in between - another ledger keeping the hull placed, so key, hull
+/// and order revisions all still match - the gathered evidence was earned
+/// before the freeze and must not be booked after the return. Every return
+/// starts a new generation, so apply refuses a batch gathered in an older one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AwakeSeats {
+    pub(crate) generation: u64,
+    pub(crate) keys: Vec<BoatKey>,
+}
 
 /// An admission in flight, holding exclusive authority over one account while
 /// the fallible work happens outside the lock.
@@ -264,11 +250,26 @@ struct AccountEntry {
     /// is collected by `ConnectionRegistry::collect_unminted` instead - or it
     /// would live for the run.
     minted: bool,
+    /// How many returns from a freeze this account has begun. See
+    /// [`AwakeSeats`].
+    generation: u64,
+    /// A return from a freeze has been committed and its resume - retiring
+    /// what the book holds off the returning river and re-basing the scan
+    /// frontiers - has not run yet. Until it has, the book is still the frozen
+    /// one, so the sweep does not act on it: a pass that took the engine guard
+    /// between the commit and the resume would fill, cancel and judge a book
+    /// the Freeze contract says is not yet back. Held by the account rather
+    /// than by the returning connection, because the obligation belongs to the
+    /// return: a returner evicted before its resume leaves it to whoever
+    /// displaced it, whose commit then reads as a return too.
+    return_pending: bool,
 }
 
 impl AccountEntry {
     fn new(incarnation: u64, minted: bool) -> Self {
         Self {
+            generation: 0,
+            return_pending: false,
             incarnation,
             connections: Vec::new(),
             pending: None,
@@ -334,11 +335,11 @@ pub(crate) enum AdmissionRefusal {
     /// policy checks against it. Retryable: the next attempt reads the ledger
     /// that actually exists.
     LedgerMoved,
-    /// This account already rides that river at a different cadence. Carries the
+    /// This account already rides some river at a different cadence. Carries the
     /// seat it is sitting in, so the refusal can name the cadence that is
     /// actually there rather than the one that was asked for.
     CadenceConflict(Seat),
-    /// This account already rides that river from a different placement origin.
+    /// This account already rides some river from a different placement origin.
     /// The epoch half of the same one-clock-per-ledger rule; carries the sitting
     /// seat for the same reason.
     PlacementConflict(Seat),
@@ -450,9 +451,6 @@ pub(crate) struct ConnectionRegistry {
     /// what keeps a recreated entry from wearing an identity an in-flight
     /// admission sampled off its predecessor. See the module docs.
     next_incarnation: AtomicU64,
-    /// The mint for [`RideEpoch`]s, registry-wide so an epoch is never reused
-    /// by any ledger on any key.
-    next_ride_epoch: AtomicU64,
 }
 
 impl ConnectionRegistry {
@@ -462,7 +460,6 @@ impl ConnectionRegistry {
             next_reservation: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
             next_incarnation: AtomicU64::new(1),
-            next_ride_epoch: AtomicU64::new(1),
         })
     }
 
@@ -543,17 +540,17 @@ impl ConnectionRegistry {
         {
             return Err(AdmissionRefusal::LedgerMoved);
         }
-        // One ledger, one clock per river, decided over both halves of that
-        // clock. The rate is compared first only so a plain second-cadence dial
-        // keeps naming itself the way the adapter already recognizes; a ride
-        // that agrees on the rate and disagrees on the epoch is refused by the
+        // One ledger, one cadence and one placement epoch, on every river it
+        // rides, decided over the seats its connections hold right now. The
+        // rate is compared first only so a plain second-cadence dial keeps
+        // naming itself the way the adapter already recognizes; a ride that
+        // agrees on the rate and disagrees on the epoch is refused by the
         // sibling arm rather than admitted.
         if !resetting
             && let Some(sitting) = entry.connections.iter().find_map(|conn| {
                 conn.ride.as_ref().filter(|ride| {
-                    *ride.river() == seat.river
-                        && (ride.speed_micros() != seat.speed_micros
-                            || ride.placement_start_ns() != seat.start_ns)
+                    ride.speed_micros() != seat.speed_micros
+                        || ride.placement_start_ns() != seat.start_ns
                 })
             })
         {
@@ -661,7 +658,13 @@ impl ConnectionRegistry {
         }
         // Sampled before this admission is installed, because installing it is
         // what makes the account attended.
-        let resumed_from_freeze = !entry.attended();
+        // A return whose resume never ran is still owed, and this admission
+        // inherits it: see `AccountEntry::return_pending`.
+        let resumed_from_freeze = !entry.attended() || entry.return_pending;
+        if resumed_from_freeze {
+            entry.generation += 1;
+            entry.return_pending = true;
+        }
         entry.pending = None;
         reservation.committed = true;
         // A reset changes ledger identity only at the admission's linearization
@@ -696,20 +699,6 @@ impl ConnectionRegistry {
                     _ => true,
                 }
         };
-        // The ride this connection joins, decided over the table as it stood
-        // before the transaction rather than after the eviction below: an
-        // incumbent replaced on the same (ledger, key) leaves no observable
-        // gap, so its successor continues its ride. See `RideEpoch`.
-        let epoch = ride
-            .as_ref()
-            .and_then(|key| {
-                entry
-                    .connections
-                    .iter()
-                    .find(|conn| conn.ledger == ledger && conn.ride.as_ref() == Some(key))
-                    .map(|conn| conn.epoch)
-            })
-            .unwrap_or_else(|| RideEpoch(self.next_ride_epoch.fetch_add(1, Ordering::Relaxed)));
         let displaced: Vec<BoundLane> = entry
             .connections
             .iter_mut()
@@ -739,7 +728,6 @@ impl ConnectionRegistry {
             ledger,
             phase: Phase::Committed,
             ride,
-            epoch,
             lanes: None,
         });
         entry.handoffs += 1;
@@ -997,10 +985,26 @@ impl ConnectionRegistry {
         })
     }
 
-    /// The boats `ledger` rides, each with the epoch of the ride on it, or
-    /// `None` while it is frozen - all answered from one snapshot of the
-    /// connection table. A key appears once per record holding it, every copy
-    /// carrying the same epoch.
+    /// The return a committed admission began is complete: its resume has run
+    /// under the ledger's engine guard. Cleared only on the ledger and by a
+    /// connection still holding its record, so a displaced returner that
+    /// reaches here late cannot clear an obligation its successor now owns.
+    pub(crate) fn finish_return(&self, account_id: &str, ledger: u64, connection_id: u64) {
+        let mut entries = self.locked();
+        if let Some(entry) = entries.get_mut(account_id)
+            && entry
+                .connections
+                .iter()
+                .any(|conn| conn.id == connection_id && conn.ledger == ledger)
+        {
+            entry.return_pending = false;
+        }
+    }
+
+    /// The boats `ledger` rides and the freeze generation it is awake in, or
+    /// `None` while it is frozen or its return has not finished - all answered
+    /// from one snapshot of the connection table. A key appears once per
+    /// record holding it. See [`AwakeSeats`].
     ///
     /// Asking `is_frozen` and then `is_seated_on` takes two snapshots, and a
     /// last connection leaving between them reads as an attended ledger seated
@@ -1009,24 +1013,21 @@ impl ConnectionRegistry {
     /// acquisition cannot disagree with itself. The sweep asks this while
     /// holding the ledger's engine guard, so the answer is the state its
     /// mutation is ordered at.
-    pub(crate) fn awake_seats(
-        &self,
-        account_id: &str,
-        ledger: u64,
-    ) -> Option<Vec<(BoatKey, RideEpoch)>> {
+    pub(crate) fn awake_seats(&self, account_id: &str, ledger: u64) -> Option<AwakeSeats> {
         let entries = self.locked();
         let entry = entries.get(account_id)?;
-        if !entry.attends(ledger) {
+        if !entry.attends(ledger) || entry.return_pending {
             return None;
         }
-        Some(
-            entry
+        Some(AwakeSeats {
+            generation: entry.generation,
+            keys: entry
                 .connections
                 .iter()
                 .filter(|conn| conn.ledger == ledger)
-                .filter_map(|conn| conn.ride.clone().map(|key| (key, conn.epoch)))
+                .filter_map(|conn| conn.ride.clone())
                 .collect(),
-        )
+        })
     }
 
     /// Whether nothing is reading this ledger of the account.
@@ -1212,82 +1213,65 @@ mod tests {
         BoatKey::new(RiverKey::synthetic(1), speed).expect("a legal speed")
     }
 
-    /// The one epoch `ledger` of `A` rides `ride(1.0)` under.
-    fn epoch_of(registry: &ConnectionRegistry, ledger: u64) -> RideEpoch {
-        let seats = registry
-            .awake_seats("A", ledger)
-            .expect("the ledger is awake");
-        let mut epochs: Vec<_> = seats
-            .into_iter()
-            .filter(|(key, _)| *key == ride(1.0))
-            .map(|(_, epoch)| epoch)
-            .collect();
-        epochs.dedup();
-        assert_eq!(epochs.len(), 1, "every record on one pair shares its epoch");
-        epochs[0]
-    }
-
-    fn admit(registry: &std::sync::Arc<ConnectionRegistry>, callsign: &str, ledger: u64) -> u64 {
+    /// Commit `callsign` onto ledger 0 riding `ride(1.0)`, returning the
+    /// connection id and whether the commit began a return.
+    fn admit(registry: &std::sync::Arc<ConnectionRegistry>, callsign: &str) -> (u64, bool) {
         let incarnation = registry.incarnation("A");
         let mut reservation = registry
             .reserve("A", Some(callsign), seat(), false, incarnation)
             .unwrap();
+        let committed = registry
+            .commit(&mut reservation, 0, Some(ride(1.0)), true)
+            .expect("an exclusive reservation commits");
+        (committed.connection_id, committed.resumed_from_freeze)
+    }
+
+    fn generation(registry: &ConnectionRegistry) -> u64 {
         registry
-            .commit(&mut reservation, ledger, Some(ride(1.0)), true)
-            .expect("an exclusive reservation commits")
-            .connection_id
+            .awake_seats("A", 0)
+            .expect("the ledger is awake")
+            .generation
     }
 
-    /// The leave-and-return the sweep cannot see from key, hull and engine
-    /// state: the ledger's last record on the key goes and a new one boards
-    /// the same key. The ride is a different one.
+    /// A committed return is not awake to the sweep until its resume finishes,
+    /// and a freeze and return start a new generation - which is what refuses
+    /// a batch gathered before the freeze and applied after the return, when
+    /// another ledger keeps the hull placed and key, hull and revisions match.
     #[test]
-    fn a_ledger_that_leaves_and_boards_the_same_key_rides_a_new_epoch() {
+    fn a_return_is_asleep_until_its_resume_and_starts_a_new_generation() {
         let registry = sampled();
-        let first = admit(&registry, "one", 0);
-        let before = epoch_of(&registry, 0);
-        registry.release("A", first);
+        let (first, returning) = admit(&registry, "one");
+        assert!(returning, "a never-attended account is a return");
         assert_eq!(registry.awake_seats("A", 0), None);
-        admit(&registry, "one", 0);
-        assert_ne!(epoch_of(&registry, 0), before);
-    }
-
-    /// The companion: one of two legs sharing the key leaves, and the ride the
-    /// other is still on continues.
-    #[test]
-    fn one_of_two_legs_on_a_key_leaving_keeps_the_epoch() {
-        let registry = sampled();
-        let first = admit(&registry, "one", 0);
-        let before = epoch_of(&registry, 0);
-        admit(&registry, "one", 0);
-        assert_eq!(epoch_of(&registry, 0), before);
+        registry.finish_return("A", 0, first);
+        let before = generation(&registry);
+        // A second leg of a live ledger is not a return.
+        let (second, returning) = admit(&registry, "one");
+        assert!(!returning);
+        assert_eq!(generation(&registry), before);
         registry.release("A", first);
-        assert_eq!(epoch_of(&registry, 0), before);
-    }
-
-    /// An eviction onto the same key is one transaction: the ledger is never
-    /// unattended there, so the successor continues the incumbent's ride.
-    #[test]
-    fn an_eviction_onto_the_same_key_keeps_the_epoch() {
-        let registry = sampled();
-        admit(&registry, "one", 0);
-        let before = epoch_of(&registry, 0);
-        admit(&registry, "two", 0);
-        assert_eq!(epoch_of(&registry, 0), before);
-    }
-
-    /// A reset is a new ledger, so it rides a new epoch even on the same key.
-    #[test]
-    fn a_reset_onto_the_same_key_rides_a_new_epoch() {
-        let registry = sampled();
-        admit(&registry, "one", 0);
-        let before = epoch_of(&registry, 0);
-        let mut reservation = registry
-            .reserve("A", Some("two"), seat(), true, registry.incarnation("A"))
-            .unwrap();
-        drop(registry.commit(&mut reservation, 1, Some(ride(1.0)), true));
+        registry.release("A", second);
         assert_eq!(registry.awake_seats("A", 0), None);
-        assert_ne!(epoch_of(&registry, 1), before);
+        let (again, returning) = admit(&registry, "one");
+        assert!(returning);
+        assert_eq!(registry.awake_seats("A", 0), None);
+        registry.finish_return("A", 0, again);
+        assert_ne!(generation(&registry), before);
+    }
+
+    /// A returner evicted before its resume ran leaves the return to its
+    /// successor, whose commit reads as a return and which alone may finish
+    /// it: the displaced returner arriving late clears nothing.
+    #[test]
+    fn an_unfinished_return_passes_to_whoever_displaces_the_returner() {
+        let registry = sampled();
+        let (first, _) = admit(&registry, "one");
+        let (second, returning) = admit(&registry, "two");
+        assert!(returning, "the successor inherits the unfinished return");
+        registry.finish_return("A", 0, first);
+        assert_eq!(registry.awake_seats("A", 0), None);
+        registry.finish_return("A", 0, second);
+        assert!(registry.awake_seats("A", 0).is_some());
     }
 
     #[test]
@@ -1301,21 +1285,46 @@ mod tests {
         ));
     }
 
-    /// The other river is a different river, so it is not a second cadence on
-    /// this one. Two sockets of one account riding two rivers at two speeds is a
-    /// supported shape, and a rule that refused it would break the default
-    /// account's two-symbol case.
+    /// One ledger carries one cadence on every river, not one per river: a
+    /// second river at another speed is refused, naming the seat held, and the
+    /// same river's speed on another river is admitted.
     #[test]
-    fn a_second_cadence_on_another_river_is_admitted() {
+    fn a_second_cadence_on_another_river_is_refused() {
+        let registry = sampled();
+        let mut first = registry.reserve("A", None, seat(), false, 1).unwrap();
+        drop(registry.commit(&mut first, 0, Some(ride(1.0)), true));
+        let elsewhere = |speed_micros| Seat {
+            river: RiverKey::synthetic(2),
+            speed_micros,
+            start_ns: None,
+        };
+        assert!(matches!(
+            registry.reserve("A", None, elsewhere(2_000_000), false, 1),
+            Err(AdmissionRefusal::CadenceConflict(held)) if held == seat()
+        ));
+        assert!(
+            registry
+                .reserve("A", None, elsewhere(1_000_000), false, 1)
+                .is_ok()
+        );
+    }
+
+    /// The epoch half on another river: a named window there would put one
+    /// ledger's rides on two simulated epochs.
+    #[test]
+    fn a_second_placement_on_another_river_is_refused() {
         let registry = sampled();
         let mut first = registry.reserve("A", None, seat(), false, 1).unwrap();
         drop(registry.commit(&mut first, 0, Some(ride(1.0)), true));
         let elsewhere = Seat {
             river: RiverKey::synthetic(2),
-            speed_micros: 2_000_000,
-            start_ns: None,
+            speed_micros: 1_000_000,
+            start_ns: Some(1_000),
         };
-        assert!(registry.reserve("A", None, elsewhere, false, 1).is_ok());
+        assert!(matches!(
+            registry.reserve("A", None, elsewhere, false, 1),
+            Err(AdmissionRefusal::PlacementConflict(held)) if held == seat()
+        ));
     }
 
     fn named_ride(start_ns: u64) -> BoatKey {

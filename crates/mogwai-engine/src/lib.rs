@@ -400,58 +400,6 @@ fn position_unrealized_checked(
     def.unrealized(qty, avg_px, mark_px)
 }
 
-/// One position row's contribution to equity at `mark_px`: market value for an
-/// equity, unrealized for every other marked class. Shared by
-/// [`Engine::valuation_snapshot`] and [`ValuationSnapshot::value_at`].
-fn valued_row(
-    def: &mogwai_protocol::InstrumentDef,
-    qty: Decimal,
-    avg_px: Decimal,
-    mark_px: Decimal,
-) -> Option<Decimal> {
-    if matches!(def.class, mogwai_protocol::InstrumentClass::Equity { .. }) {
-        def.notional(qty, mark_px)
-    } else {
-        position_unrealized_checked(def, qty, avg_px, mark_px)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SnapshotRow {
-    def: mogwai_protocol::InstrumentDef,
-    qty: Decimal,
-    avg_px: Decimal,
-}
-
-/// An account's equity in one currency as a function of one symbol's price,
-/// frozen by [`Engine::valuation_snapshot`].
-#[derive(Debug, Clone)]
-pub struct ValuationSnapshot {
-    /// Every term that does not move with the symbol, summed exactly. `None`
-    /// when one of them could not be valued, which makes every reading `None`
-    /// as it would in `valuation_at`.
-    fixed: Option<ExactSum>,
-    /// Base-asset balances whose pricing pair is the moving symbol.
-    spot: Vec<Decimal>,
-    /// The moving symbol's own position rows.
-    rows: Vec<SnapshotRow>,
-}
-
-impl ValuationSnapshot {
-    /// Equity with the moving symbol priced at `px`.
-    #[must_use]
-    pub fn value_at(&self, px: Decimal) -> Option<Decimal> {
-        let mut total = self.fixed?;
-        for amount in &self.spot {
-            total.add(amount.checked_mul(px)?);
-        }
-        for row in &self.rows {
-            total.add(valued_row(&row.def, row.qty, row.avg_px, px)?);
-        }
-        total.to_decimal_checked()
-    }
-}
-
 /// [`position_unrealized_checked`], saturating in the direction of the P and L
 /// on overflow.
 ///
@@ -1217,14 +1165,23 @@ impl Engine {
     /// What this account would be worth in `currency` if the named symbols were
     /// priced at the given prices instead of at their last marks.
     ///
-    /// The sweeper asks this at a span's high and low. Equity is monotone in the
-    /// price of a held instrument (a linear class is affine in the mark, an
-    /// `Inverse` is reciprocal but never turns around over positive prices), so
-    /// the span's extremes are where equity is extreme. That is not the
-    /// tick-resolution answer for a peak-equity trailing drawdown, whose floor
-    /// moves with the running peak: equity 100, 130, 110, 140 breaches a 15
-    /// allowance at 110 while both extremes clear. The ordered replacement is
-    /// [`Engine::valuation_snapshot`], valued at every print in record order.
+    /// This is what makes tick-resolution risk possible without a tick-resolution
+    /// evaluation. Equity is monotone in the price of a held instrument, so its
+    /// extreme over a span is attained at a price extreme; asking this question
+    /// at the span's high and its low answers what a per-tick walk would have
+    /// found, at two evaluations rather than thousands. The engine lock is taken
+    /// once, by the sweeper, exactly as before.
+    ///
+    /// Monotone, not linear, and the distinction is load-bearing now that the
+    /// derivative contribution runs the instrument's own arithmetic. A linear
+    /// class contributes `(mark - avg) * qty * multiplier`, which is affine in
+    /// `mark`; an `Inverse` contributes `(1/avg - 1/mark) * qty * multiplier`,
+    /// which is strictly convex or concave and never affine. What the two-point
+    /// evaluation actually needs is only that the contribution never turns
+    /// around inside the span, and `-1/mark` is monotonically increasing over
+    /// every positive price, so it does not. The property fails only at a price
+    /// of zero, which is not a price the tape's extremes can take and which
+    /// [`position_unrealized_checked`] answers as zero in any case.
     ///
     /// An override for a symbol the account does not hold changes nothing, and a
     /// symbol with no override keeps its last mark - so a span on one river
@@ -1290,92 +1247,15 @@ impl Engine {
             // helper still values a flat row as zero if one is present, so
             // the contribution is defined independently of position cleanup.
             let mark_px = overridden(symbol).unwrap_or(position.mark_px);
-            total.add(valued_row(def, position.qty, position.avg_px, mark_px)?);
+            let contribution =
+                if matches!(def.class, mogwai_protocol::InstrumentClass::Equity { .. }) {
+                    def.notional(position.qty, mark_px)?
+                } else {
+                    position_unrealized_checked(def, position.qty, position.avg_px, mark_px)?
+                };
+            total.add(contribution);
         }
         total.to_decimal_checked()
-    }
-
-    /// Freeze everything [`Engine::valuation_at`] would read for `currency`
-    /// except the price of `symbol`, so a caller can value the account at many
-    /// prints of that one river without holding the engine.
-    ///
-    /// This is the valuation half of ordered policy evidence: a sequencer walk
-    /// observes every print of its ride in record order, and between two commits
-    /// nothing in the book moves but that price. It is exact rather than fitted.
-    /// Two valuations cannot recover the function, because an inverse
-    /// contribution is reciprocal in the price and a spot base asset may switch
-    /// pricing pair once the overridden symbol counts as priced; the snapshot
-    /// keeps the terms and reruns the same checked arithmetic, so
-    /// [`ValuationSnapshot::value_at`] answers exactly what `valuation_at`
-    /// answers with that one override, `None` included.
-    ///
-    /// A snapshot is valid only until the next engine write; the caller owns
-    /// the check that nothing committed since it was taken.
-    #[must_use]
-    pub fn valuation_snapshot(&self, currency: &str, symbol: &Symbol) -> ValuationSnapshot {
-        let priced = |candidate: &Symbol| -> bool {
-            candidate == symbol || self.last_marks.contains_key(candidate)
-        };
-        let mut fixed = Some(ExactSum::from_term(
-            self.account
-                .balances
-                .get(currency)
-                .copied()
-                .unwrap_or(Decimal::ZERO),
-        ));
-        let mut spot = Vec::new();
-        for (held_currency, amount) in &self.account.balances {
-            if held_currency == currency || amount.is_zero() {
-                continue;
-            }
-            let chosen = self
-                .instruments
-                .iter()
-                .filter(|(_, def)| {
-                    def.class.base_currency() == Some(held_currency.as_str())
-                        && def.class.settlement_currency() == currency
-                })
-                .map(|(candidate, _)| candidate)
-                .filter(|candidate| priced(candidate))
-                .min();
-            match chosen {
-                Some(chosen) if chosen == symbol => spot.push(*amount),
-                Some(chosen) => {
-                    let term = self
-                        .last_marks
-                        .get(chosen)
-                        .and_then(|price| amount.checked_mul(*price));
-                    match (term, fixed.as_mut()) {
-                        (Some(term), Some(sum)) => sum.add(term),
-                        _ => fixed = None,
-                    }
-                }
-                None => fixed = None,
-            }
-        }
-        let mut rows = Vec::new();
-        for ((position_symbol, _), position) in &self.account.positions {
-            let Some(def) = self.instruments.get(position_symbol) else {
-                continue;
-            };
-            if !def.class.is_marked() || def.class.settlement_currency() != currency {
-                continue;
-            }
-            if position_symbol == symbol {
-                rows.push(SnapshotRow {
-                    def: def.clone(),
-                    qty: position.qty,
-                    avg_px: position.avg_px,
-                });
-                continue;
-            }
-            let term = valued_row(def, position.qty, position.avg_px, position.mark_px);
-            match (term, fixed.as_mut()) {
-                (Some(term), Some(sum)) => sum.add(term),
-                _ => fixed = None,
-            }
-        }
-        ValuationSnapshot { fixed, spot, rows }
     }
 
     #[must_use]
@@ -2030,11 +1910,16 @@ impl Engine {
     ///
     /// Nothing is owed for the span skipped, on the same reasoning as
     /// `rebase_scans`: no pass watched that water on this account's behalf.
-    pub fn rebase_future_scans(&mut self, now_ns: u64) -> usize {
+    ///
+    /// Scoped to `symbol`, the binding passenger's river, because `now_ns` is
+    /// that river's cursor and says nothing about any other: a live ledger's
+    /// other river can be read by a boat placed earlier, whose valid frontiers
+    /// sit ahead of this one's now.
+    pub fn rebase_future_scans(&mut self, symbol: &str, now_ns: u64) -> usize {
         let mut rebased = 0;
         for pos in 0..self.open.len() {
             let order = &mut self.open[pos];
-            if order.scanned_ns <= now_ns {
+            if order.submit.symbol.as_ref() != symbol || order.scanned_ns <= now_ns {
                 continue;
             }
             order.scanned_ns = now_ns;
@@ -2317,16 +2202,14 @@ impl Engine {
         marks: &[(Symbol, Decimal, Option<MarketReading>)],
         ts: u64,
     ) -> MarkOutcome {
-        let settled = self.book_settlement(marks);
-        self.finish_settlement(marks, ts, settled)
-    }
-
-    /// Book variation margin and reset basis, retaining the settlement book
-    /// for the maintenance phase. Returns whether a position was settled.
-    pub fn book_settlement(&mut self, marks: &[(Symbol, Decimal, Option<MarketReading>)]) -> bool {
         self.record_book_pairs(marks);
+        let marks: Vec<(Symbol, Decimal)> = marks
+            .iter()
+            .map(|(symbol, mark, _)| (Symbol::clone(symbol), *mark))
+            .collect();
+        let marks = &marks[..];
         let mut settled = false;
-        for (symbol, settle_px, _) in marks {
+        for (symbol, settle_px) in marks {
             let Some(def) = self.instruments.get(symbol) else {
                 continue;
             };
@@ -2383,23 +2266,8 @@ impl Engine {
             }
             settled = true;
         }
-        settled
-    }
-
-    /// Run maintenance and report the settlement instant after accounting.
-    /// The caller can book funding and expiry between the two phases.
-    pub fn finish_settlement(
-        &mut self,
-        marks: &[(Symbol, Decimal, Option<MarketReading>)],
-        ts: u64,
-        settled: bool,
-    ) -> MarkOutcome {
-        let marks: Vec<_> = marks
-            .iter()
-            .map(|(symbol, mark, _)| (Symbol::clone(symbol), *mark))
-            .collect();
         let mut events = Vec::new();
-        let originated_orders = self.apply_margin_breaches(&marks, ts, &mut events);
+        let originated_orders = self.apply_margin_breaches(marks, ts, &mut events);
         if settled || originated_orders > 0 {
             events.retain(|event| !matches!(event, VenueMessage::AccountState(_)));
             // Venue maintenance, settlement: reports unconditionally and
@@ -5003,33 +4871,6 @@ mod tests {
             liquidation_px(&outcome.events, "LQ-"),
             Decimal::from(19_990)
         );
-    }
-
-    #[test]
-    fn settlement_accounting_leaves_exposure_for_the_maintenance_phase() {
-        let mut engine = futures_engine(3000, MarginBreachAction::Liquidate);
-        fill_future(&mut engine, "F-1", Side::Buy, 1, 21_000);
-        let reading = book_at(20_000, 19_990, 20_010, 3);
-        let marks = [("MNQ".into(), Decimal::from(20_000), Some(reading))];
-
-        let settled = engine.book_settlement(&marks);
-        assert!(settled);
-        let booked = engine.account_snapshot(3);
-        assert_eq!(
-            booked.positions.len(),
-            1,
-            "accounting ran maintenance early"
-        );
-        assert_eq!(booked.positions[0].avg_px, Decimal::from(20_000));
-        assert_eq!(booked.balances[0].total, Decimal::from(1000));
-
-        let outcome = engine.finish_settlement(&marks, 3, settled);
-        assert_eq!(outcome.originated_orders, 1);
-        assert_eq!(
-            liquidation_px(&outcome.events, "LQ-"),
-            Decimal::from(19_990)
-        );
-        assert!(engine.account_snapshot(3).positions.is_empty());
     }
 
     #[test]
@@ -8636,8 +8477,8 @@ mod tests {
     /// A scan batch settles cash at each hit's tape instant, not at the pass
     /// instant: a credit due strictly before a hit is released ahead of it, one
     /// due at the hit's own instant is left for the coincident group's cash
-    /// phase, which runs after the hits. The results name no open order, so
-    /// the release is all they can do - which isolates the cut.
+    /// phase, which runs after the hits. And only a hit that is still its
+    /// order's moves cash: a stale result proves nothing about the tape.
     #[test]
     fn a_scan_batch_releases_cash_only_strictly_before_each_hit() {
         let mut e = equity_engine(&Shares {
@@ -8646,26 +8487,42 @@ mod tests {
         });
         trade(&mut e, share_order("BUY", Side::Buy, 50), 1);
         trade(&mut e, share_order("SELL", Side::Sell, 50), 2);
-        let stray = |ts: u64| ScanResult {
+        let pass = 500;
+        let stray = ScanResult {
             client_order_id: ClientOrderId::from("gone"),
             from_ns: 0,
             revision: 0,
-            hit: Some(Hit::flat(ts, Decimal::from(100))),
-            scanned_to_ns: ts,
+            hit: Some(Hit::flat(101, Decimal::from(100))),
+            scanned_to_ns: 101,
         };
-        let pass = 500;
-        let (_, _, released) = e.apply_scans_on_clock(&[stray(100)], pass, SimClock::identity());
+        let (_, _, released) = e.apply_scans_on_clock(&[stray], pass, SimClock::identity());
+        assert!(!released, "a result naming no open order moved cash");
+        assert_eq!(balance(&e.snapshot(3), "USD").locked, Decimal::from(5_000));
+        for id in ["R1", "R2"] {
+            let mut limit = order_with(id, Side::Buy, "AAPL", 1, Some(Decimal::from(90)));
+            limit.order_type = OrderType::Limit;
+            rest_limit(&mut e, limit, 100, 3);
+        }
+        let scans = e.pending_scans();
+        let hit_at = |id: &str, ts: u64| {
+            let scan = scans
+                .iter()
+                .find(|scan| scan.client_order_id.as_str() == id)
+                .expect("the limit rests");
+            ScanResult {
+                hit: Some(Hit::flat(ts, scan.px)),
+                ..result(scan, false, ts)
+            }
+        };
+        let (_, _, released) =
+            e.apply_scans_on_clock(&[hit_at("R1", 100)], pass, SimClock::identity());
         assert!(
             !released,
             "a hit at the credit's own instant precedes its settlement"
         );
-        assert_eq!(balance(&e.snapshot(3), "USD").locked, Decimal::from(5_000));
-        // Scan order puts the late hit last; the tape-order sort must not
-        // matter to the outcome here, only that the 101 hit releases.
         let (_, _, released) =
-            e.apply_scans_on_clock(&[stray(101), stray(50)], pass, SimClock::identity());
+            e.apply_scans_on_clock(&[hit_at("R2", 101)], pass, SimClock::identity());
         assert!(released, "a hit one nanosecond later sees settled cash");
-        assert_eq!(balance(&e.snapshot(4), "USD").locked, Decimal::ZERO);
     }
 
     // --- Rivers nobody is reading --------------------------------------------
@@ -8767,7 +8624,7 @@ mod tests {
         assert_eq!(e.pending_scans()[0].from_ns, 9_000);
 
         assert_eq!(
-            e.rebase_future_scans(20_000),
+            e.rebase_future_scans("BTCUSDT", 20_000),
             0,
             "a frontier trailing the cursor is ordinary and must be left alone"
         );
@@ -8778,7 +8635,12 @@ mod tests {
         );
 
         assert_eq!(
-            e.rebase_future_scans(100),
+            e.rebase_future_scans("MNQ", 100),
+            0,
+            "another river's cursor says nothing about this order's frontier"
+        );
+        assert_eq!(
+            e.rebase_future_scans("BTCUSDT", 100),
             1,
             "a frontier ahead of the cursor is the eviction-reconnect stall and must be moved"
         );
@@ -10543,7 +10405,7 @@ mod tests {
         assert!(
             e.expire_orders(10_000, "SOMETHING-ELSE", &[], 10_000)
                 .is_empty(),
-            "another ride's clock must not expire this order"
+            "another river's clock must not expire this order"
         );
         assert_eq!(e.open.len(), 1);
 
@@ -14680,81 +14542,6 @@ mod tests {
             Some(Decimal::ZERO),
             "a flat row is worth zero, not unanswerable"
         );
-    }
-
-    /// An inverse contribution is reciprocal in the price, so no line through
-    /// two valuations reproduces it; the snapshot reruns the row arithmetic and
-    /// agrees with `valuation_at` at every price, including off the line.
-    #[test]
-    fn a_valuation_snapshot_is_exact_for_an_inverse_position() {
-        let mut e = inverse_engine();
-        inverse_position(&mut e);
-        let symbol = Symbol::from("XBTUSD");
-        let snapshot = e.valuation_snapshot("XBT", &symbol);
-        for px in [50, 100, 200, 400] {
-            let px = Decimal::from(px);
-            assert_eq!(
-                snapshot.value_at(px),
-                e.valuation_at("XBT", &[(Symbol::clone(&symbol), px)]),
-                "snapshot and valuation_at disagree at {px}"
-            );
-        }
-        assert_eq!(
-            snapshot.value_at(Decimal::from(50)),
-            Some(Decimal::from(-10))
-        );
-    }
-
-    /// The overridden symbol counts as priced, so a spot base asset can switch
-    /// its pricing pair to it even when the standing valuation used another
-    /// pair; and an unpriceable fixed term answers `None` at every price.
-    #[test]
-    fn a_valuation_snapshot_follows_the_override_pricing_choice_and_none() {
-        let template = default_instruments()
-            .into_iter()
-            .find(|def| def.symbol.as_ref() == "BTCUSDT")
-            .expect("the default spot instrument");
-        let mut alpha = template.clone();
-        alpha.symbol = "ALPHA".into();
-        let mut zed = template;
-        zed.symbol = "ZED".into();
-        let mut e = Engine::build(EngineConfig {
-            account_id: test_account_id(),
-            instruments: vec![alpha, zed],
-            balances: HashMap::from([
-                ("BTC".to_owned(), Decimal::from(2)),
-                ("USDT".to_owned(), Decimal::from(10)),
-            ]),
-            fill_seed: 7,
-            oms_type: mogwai_protocol::OmsType::Netting,
-            id_namespace: None,
-        });
-        e.last_marks.insert("ZED".into(), Decimal::from(300));
-        assert_eq!(e.valuation_in("USDT"), Some(Decimal::from(610)));
-        let alpha = Symbol::from("ALPHA");
-        let snapshot = e.valuation_snapshot("USDT", &alpha);
-        for px in [90, 100, 110] {
-            let px = Decimal::from(px);
-            assert_eq!(
-                snapshot.value_at(px),
-                e.valuation_at("USDT", &[(Symbol::clone(&alpha), px)]),
-                "the override makes ALPHA the pricing pair at {px}"
-            );
-        }
-        assert_eq!(
-            snapshot.value_at(Decimal::from(100)),
-            Some(Decimal::from(210))
-        );
-
-        let zed = Symbol::from("ZED");
-        e.last_marks.clear();
-        e.account.balances.insert("ETH".to_owned(), Decimal::ONE);
-        let snapshot = e.valuation_snapshot("USDT", &zed);
-        assert_eq!(
-            e.valuation_at("USDT", &[(Symbol::clone(&zed), Decimal::ONE)]),
-            None
-        );
-        assert_eq!(snapshot.value_at(Decimal::ONE), None);
     }
 
     /// `order_hold_entry` declines a `Resting::Held` child before it

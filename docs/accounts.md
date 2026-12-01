@@ -115,7 +115,7 @@ default account. An id the run has not seen creates that account there and
 then, funded from `[balances]` and unpoliced - which is why an account only
 needs `POST /accounts` when its terms differ from the run's.
 
-Two refusals are decided before anything is claimed, so a refused upgrade
+Three refusals are decided before anything is claimed, so a refused upgrade
 displaces nobody:
 
 - funding. `account <id> is not funded in <currency>, which is what <symbol>
@@ -123,11 +123,16 @@ displaces nobody:
   of the ledger the connection will actually get, which under
   `reset_account_on_reconnect` is a fresh one built from `[balances]`.
 - cadence. `account <id> is already seated on <symbol> at speed <speed>; a
-  ledger carries one cadence`. Two sockets of one account cannot ride two
-  speeds of one river, because that would judge one ledger on two clocks. The
-  rule holds while any of the account's passengers is riding that river and
-  lifts once the last leaves; other rivers are unaffected, and other accounts
-  may ride the same river at any speed they like.
+  ledger carries one cadence`, naming a symbol and speed the account is
+  already riding. Two sockets of one account cannot ride two speeds, on one
+  river or on two, because that would judge one ledger on two clocks. The rule
+  holds while any of the account's passengers is riding and lifts once the
+  last leaves; other accounts may ride any river at any speed they like.
+- placement. `account <id> is already seated on <symbol> from <placement>; a
+  ledger rides one placement`. A named tape window moves its boat's simulated
+  epoch to the window's start, so one account cannot mix a named window with
+  the run's shared placement, or two windows with different starts, on any of
+  its rivers. Lifted the same way.
 
 An account rides as many rivers as its passengers have boarded. Every socket
 under one id acts on that one ledger whatever symbol it bound, so a consumer
@@ -148,7 +153,7 @@ not care. Whether they land on one river or on several - a different seed or a
 different generator arm gives a different river key - is immaterial to it. It is
 usually an operator mistake rather than a plan, because those strategies share
 one ledger and so net against each other, and because a ledger carries one
-cadence per river. Neither is a ground for refusal: mogwai serves what is asked
+cadence. Neither is a ground for refusal: mogwai serves what is asked
 for and leaves the arrangement to the operator.
 
 **One strategy reading several symbols.** Not supported. This is the

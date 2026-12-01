@@ -89,8 +89,8 @@ pub use record::{
 pub use tape_rng::{FILL_LANES, TapeRng, UNTAGGED_DOMAIN, philox4x32_10, philox4x32_10_lanes};
 pub use trigger::{
     BookState, FILL_HORIZON_NS, INSTANT_RECORD_CAP, MIN_VOL_SAMPLES, TriggerScan, VOL_WINDOW_NS,
-    VolReading, Walk, book_reading, market_snapshot_reading, scan_first_hit_instant,
-    scan_observed_instants, scan_triggers, vol_reading, vol_reading_from_trades,
+    VolReading, Walk, book_reading, market_snapshot_reading, scan_triggers, vol_reading,
+    vol_reading_from_trades,
 };
 
 /// Identity of the tape generation process, not of any one path. Two runs are

@@ -617,12 +617,11 @@ moved to the request does. An absent
 speed uses the configured default. Speed is finite and non-negative, capped at
 1,000,000, and quantized to micro-multiples, so `100` and `100.0000001` share.
 A different quantized speed places a second boat on the same river. Two
-sockets on one account cannot ride two cadences of one river: that would give
-the ledger two clocks, and the second upgrade is a `400` naming the sitting
-speed. The one-cadence rule belongs to the account and holds for as long as any
-of its passengers is riding that river. Once the last of them has gone the
-account may take the river at a new cadence, and no other passenger of that
-account has to disconnect for it. Duration is simulated milliseconds from
+sockets on one account cannot ride two cadences, of one river or of two: that
+would give the ledger two clocks, and the second upgrade is a `400` naming a
+river and speed the account is sitting on. The one-cadence rule belongs to the
+account and holds for as long as any of its passengers is riding. Once the last
+of them has gone the account may return at a new cadence. Duration is simulated milliseconds from
 boarding and belongs to the passenger, not the boat, so passengers with
 different durations share.
 
@@ -639,12 +638,13 @@ both legs close at the window's end. The completion frame declares the full
 `end - start` either way and reports `elapsed_ns` as the ride actually taken, so
 a late leg reports less than it declared.
 
-One ledger rides one placement of one river, the same rule as one cadence and
-for the same reason. An account already on a river under one window cannot open
-a second socket on that river under different bounds, or under the run's shared
-origin, and is refused with `a ledger rides one placement` in the 400 body.
-Different rivers are unaffected, and the paired legs of one adapter agree on
-their bounds by construction.
+One ledger rides one placement, the same rule as one cadence and for the same
+reason: a named window moves its boat's simulated epoch to the window's start.
+An account already riding under one window start cannot open a socket on any
+river under a different start, or under the run's shared origin, and is refused
+with `a ledger rides one placement` in the 400 body. Windows sharing a start
+and differing only in their end are one placement. The paired legs of one
+adapter agree on their bounds by construction.
 
 `MogwaiDataClientConfig` and `MogwaiExecClientConfig` expose the same choices as
 `speed: Option<f64>`, `duration_ms: Option<u64>`, `window_start_ns`, and

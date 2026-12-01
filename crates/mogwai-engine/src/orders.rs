@@ -1194,14 +1194,14 @@ impl Engine {
     /// stop resting at the session boundary whether or not the tape came near
     /// it.
     ///
-    /// Scoped to `symbol`, the instrument of the ride whose clock `now_ns` was
-    /// read on, and to nothing else. A ledger rides several rivers at different
-    /// speeds, so one ride's now says nothing about another's: a fast ride's
-    /// pass used to expire a slow ride's good-till-date order before the slow
-    /// ride had walked the span in which that order could still fill, and the
-    /// slow ride's later pass then found an empty book and reported nothing
-    /// missing. An order on a symbol no ride is reading is not stranded here:
-    /// the sweep cancels unreadable orders and a return retires them.
+    /// Scoped to `symbol`, the instrument of the river whose clock `now_ns` was
+    /// read on, and to nothing else. A ledger rides several rivers at one
+    /// speed, but each boat's clock is anchored on the wall instant it was
+    /// placed, so one river's now says nothing about another's: a pass on a
+    /// river placed earlier used to expire a good-till-date order on one placed
+    /// later before that river had walked the span in which the order could
+    /// still fill. An order on a symbol no seat is reading is not stranded
+    /// here: the sweep cancels unreadable orders and a return retires them.
     ///
     /// `closes` are the instants in the swept span at which `symbol`'s session
     /// went from open to shut, enumerated by the calendar rather than inferred
@@ -1450,15 +1450,6 @@ impl Engine {
                 .map_or((u64::MAX, u64::MAX), |hit| (hit.ts_ns, hit.seq))
         });
         for result in order {
-            // Credits due strictly before this hit settle before it reads
-            // buying power. A credit due at the hit's own instant does not: the
-            // coincident group commits hits first, then cash maturity, which
-            // the caller's release through its proven cut performs.
-            if let Some(hit) = result.hit.as_ref()
-                && hit.ts_ns > 0
-            {
-                cash_released |= self.release_settled_cash(hit.ts_ns - 1);
-            }
             // A walk is shared by every scan on a river and reports one reached
             // instant for all of them, which can sit below a scan that started
             // later - the walk stopped on another scan's hit, or on its budget,
@@ -1477,6 +1468,17 @@ impl Engine {
             }) else {
                 continue;
             };
+            // Credits due strictly before this hit settle before it reads
+            // buying power, and only for a hit that is still this order's: a
+            // stale result proves nothing about the tape and must not move
+            // cash. A credit due at the hit's own instant does not settle here:
+            // hits at an instant commit first, then cash maturity, which the
+            // caller's release through its proven cut performs.
+            if let Some(hit) = result.hit.as_ref()
+                && hit.ts_ns > 0
+            {
+                cash_released |= self.release_settled_cash(hit.ts_ns - 1);
+            }
             let resting = self.open[pos].resting;
             if let (Resting::Conditional { .. }, Some(hit)) = (resting, result.hit.as_ref()) {
                 // The product resumes from the hit's own instant, exclusive, the
