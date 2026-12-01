@@ -98,7 +98,9 @@ boat makes it ahead of or behind a push from another. `GET /account` therefore
 keeps the venue stamp and labels it: the body, the protocol's
 `http::AccountSnapshot`, nests the unchanged `AccountState` under `account`
 beside a `clock: "venue"` field, so a consumer can never mistake that
-`ts_event` for boat time; pushes are ordered against pulls by sequence.
+`ts_event` for boat time; pushes are ordered against pulls by sequence, the
+`SnapshotOrder` (ledger namespace and revision) every capture of an opened
+ledger carries.
 `/clock` goes further and renders only the venue's: it named a river and rendered
 that river's boat clock until that made an anonymous route a boat-discovery
 surface, so the parameters are refused now and the per-boat instant reaches a

@@ -956,28 +956,44 @@ classes.
   on an unrepresentable amount and have no repair counterpart to the one
   balance rows now have in `balance_row`. Both want a test before any change.
 
-- **Account snapshots have no venue-owned order, so the adapter orders them
-  by timestamps that cannot order them.** `admit_account_snapshot` compares
-  `ts_event` across the connect-time `GET /account` pull, stamped on the venue
-  clock, and pushed frames, stamped on the boat clock; `reference/clock.md`
-  says the two axes must be ordered by sequence, and the wire has none. So a
-  legitimate push can be dropped as stale after a pull, and equal-ts frames
-  are passed on the assumption that they are identical, which the venue does
-  not guarantee. The same gap is why the adapter cannot set nautilus's
-  `balances_snapshot_complete`, so a ledger replaced by
-  `reset_account_on_reconnect` or collected by `account_ttl_ms` leaves any
-  currency the old ledger reported cached at its old value in nautilus, and
-  an all-empty frame leaves the margin account's old margin maps standing.
-  Shape of the fix: a per-account snapshot order (ledger incarnation plus
-  capture revision) assigned where the venue captures the ledger and carried
-  by both the pull and the pushes, the adapter admitting by it, and the flag
-  set only on a frame that is newest by it and converted every balance row.
-  Acceptance: a host keeping its account cache across a ledger replacement
-  receives and applies the replacement ledger's balances without placing
-  another order, and the flagged frame clears nautilus's own
-  `ts_event >= last` gate rather than degrading to an upsert there. The
-  internal redial does no pull and the venue's resume path sends no fresh
-  balance frame, so delivery is part of the work, not just ordering.
+- **A within-ledger degraded snapshot can be rolled back by an older whole
+  one.** `admit_account_snapshot` forwards a degraded capture without moving
+  the revision watermark, so a whole capture with a lower revision arriving
+  after it (reorder havoc) is admitted and overwrites the rows the degraded
+  one did convert. Deliberate today - a partial view beats none and the
+  frontier rule forbids advancing over it - but the alternative, per-row
+  merge or refusing degraded frames once a whole baseline exists, was never
+  weighed. Wants a test showing the rollback first.
+
+- **A replacement nautilus refuses is still recorded as established.** On the
+  pump path the adapter records a ledger as established when it enqueues the
+  whole replacement, not when the host applies it; `connect` checks
+  application by event id, the pump cannot. A cash account refusing a
+  decoded negative total would leave the replacement unapplied while the next
+  dial names the ledger as held, so the venue offers nothing. Closing it means
+  observing application off the runner thread, which the adapter has no
+  handle for today.
+
+- **`generate_account_state` bypasses the snapshot order.** The trait method
+  emits a host-supplied `AccountState` with no admission, no `ts_event`
+  floor and no currency bookkeeping, so a host calling it can land a state
+  between admitted ones or ahead of the floor. Either fold it into the same
+  bookkeeping or state the scope at the method.
+
+- **A sweep's account frame can pair pre-liquidation balances with
+  post-liquidation risk.** The sweeper can capture an account snapshot before
+  policy enforcement, append liquidation output, and then stamp the batch's
+  risk from the engine's final equity, so an earlier frame carries a risk
+  image later than its balances. The snapshot order orders the balance image
+  only. If the frame is promised as one atomic image, the capture belongs
+  after enforcement.
+
+- **Two execution clients on one nautilus account row are not ordered
+  against each other.** Each client admits snapshots against its own dial and
+  watermark; command output goes only to the issuing socket. Two clients
+  writing one cache row - one host, two execution clients, one account id -
+  interleave with no shared admission. Not a shipped topology; would need a
+  shared admission decision or the ordering check at host application.
 
 - **The adapter synthesizes a terminal rejection for a write it cannot prove
   undelivered.** A receipt can outlive writer teardown after the bytes reached
@@ -1035,6 +1051,11 @@ classes.
   field nothing consumes" claim outlived its fix twice.
 
 ## Tests and tooling
+
+- **`a_flat_inverse_position_does_not_void_the_accounts_valuation` says flat
+  rows are never removed.** `apply_position` removes a row that closes flat,
+  so the test's doc comment states something the engine does not do. Reword
+  it to what the test actually pins.
 
 - **`a_pass_costs_one_walk_per_symbol_not_per_order` is weaker than its
   name.** It compares only the `drained` counts the pass reports, so an

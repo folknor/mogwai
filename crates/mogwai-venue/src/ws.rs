@@ -74,6 +74,12 @@ pub(crate) struct Passenger {
     /// which cancels resting orders and closes positions - not something an
     /// ordinary second socket of a live account may do.
     pub(crate) resumed_from_freeze: bool,
+    /// The ledger the consumer said it already holds a whole view of, from the
+    /// upgrade's `established` key: `None` for a socket that wants no account
+    /// state, `Some("")` for one that holds none. When it is `Some` and names
+    /// any ledger but the one boarded, the socket is sent one account capture
+    /// once bound. See `mogwai_protocol::http::ESTABLISHED_PARAM`.
+    pub(crate) established: Option<String>,
     /// This connection's registration, given up when the socket is done with it.
     ///
     /// An `Option` so `handle_socket` can give it up the instant it has released
@@ -163,9 +169,20 @@ pub(crate) async fn ws_upgrade(
         Ok(passenger) => passenger,
         Err(refusal) => return refusal,
     };
-    ws.max_message_size(mogwai_protocol::MAX_INBOUND_MESSAGE_BYTES)
+    // Named on the 101 itself, from the account the commit installed this
+    // connection on: the one answer to "which ledger did this dial board" that
+    // no concurrent replacement can change after the fact. See
+    // `mogwai_protocol::http::LEDGER_HEADER`.
+    let ledger = axum::http::HeaderValue::from_str(&passenger.account_state.namespace)
+        .expect("a ledger namespace is ASCII alphanumerics, a legal header value");
+    let mut response = ws
+        .max_message_size(mogwai_protocol::MAX_INBOUND_MESSAGE_BYTES)
         .max_frame_size(mogwai_protocol::MAX_INBOUND_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, passenger))
+        .on_upgrade(move |socket| handle_socket(socket, state, passenger));
+    response
+        .headers_mut()
+        .insert(mogwai_protocol::http::LEDGER_HEADER, ledger);
+    response
 }
 
 /// Everything `/ws` decides, from the query to a fully admitted passenger, with
@@ -219,6 +236,23 @@ async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Respons
         return Err((
             StatusCode::BAD_REQUEST,
             format!("callsign is not usable: {reason}"),
+        )
+            .into_response());
+    }
+    // Bounded like the callsign above, and by the same reasoning, and refused
+    // rather than truncated: a consumer naming a ledger this venue could never
+    // have issued has a defect worth a 400, not a capture it did not need.
+    if let Some(established) = query.established.as_deref()
+        && (established.len() > mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
+            || !established.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "established names no ledger this venue issues: a ledger name is at most {} \
+                 ASCII alphanumerics",
+                mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
+            ),
         )
             .into_response());
     }
@@ -496,6 +530,7 @@ async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Respons
     // Taken before the tail below, and therefore before the 101. See the field.
     let alive = state.run.passenger_guard();
     let callsign = query.callsign.clone();
+    let established = query.established.clone();
     let duration_ms = query.duration_ms;
     // Kept behind, because the id itself moves into the tail and the two
     // failure answers below have to name the account they could not admit.
@@ -599,6 +634,7 @@ async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Respons
             account_state,
             presented_identity: callsign,
             resumed_from_freeze: committed.resumed_from_freeze,
+            established,
             attach: Some(attach),
             // Before the 101, not inside the spawned handler. See the field.
             alive,
@@ -1475,10 +1511,43 @@ async fn handle_socket(socket: WebSocket, state: AppState, mut passenger: Passen
             passenger.resumed_from_freeze,
         )
         .await;
+    // The ledger handoff. A consumer that said which ledger it holds a whole
+    // view of, and boarded a different one - a reset or TTL-collected ledger on
+    // a redial, a replacement another socket made, a first view that never
+    // arrived whole - is sent one capture of the ledger it boarded, taken after
+    // the resume so it reflects whatever the resume retired. Without it an
+    // idle consumer kept the old ledger's balances until its next order.
+    //
+    // It is an ordinary account frame on the ordinary swept path, so a
+    // blackout or an inbound havoc drop loses it like any other; that loss is
+    // the venue being unreachable, and the next dial still names the old
+    // ledger and is offered again. It never passes `push_account_snapshot`, so
+    // it cannot spend an armed `DropNextAccountUpdate`, and a consumer naming
+    // the ledger it boards gets nothing - a redial does not heal an update the
+    // operator chose to lose.
+    let offer = passenger
+        .established
+        .as_deref()
+        .is_some_and(|established| established != passenger.account_state.namespace);
     if !resumed.is_empty() {
         let shape = passenger.account_state.engine.lock().await.book_shape();
         if let Some(reservation) = lanes.reserve_swept(&shape, resumed.len(), resumed.len()) {
             drop(lanes.submit_produced(reservation, Instant::now(), None, resumed));
+        }
+    }
+    // Its own batch and its own reservation, after the resume's: a swept batch
+    // is bounded for one account frame, and the resume may already carry one.
+    // A zero-order sweep bound is exactly one account frame at this shape.
+    if offer {
+        let mut engine = passenger.account_state.engine.lock().await;
+        let mut frame = vec![VenueMessage::AccountState(
+            engine.account_snapshot(crate::config::sim_now_ns(boat_sim)),
+        )];
+        crate::http::stamp_account_risk(&engine, &passenger.account_state, &mut frame);
+        let shape = engine.book_shape();
+        drop(engine);
+        if let Some(reservation) = lanes.reserve_swept(&shape, 0, 0) {
+            drop(lanes.submit_produced(reservation, Instant::now(), None, frame));
         }
     }
     let pump = spawn_exec_pump(

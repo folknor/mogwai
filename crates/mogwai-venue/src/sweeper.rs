@@ -1565,6 +1565,7 @@ mod tests {
             positions: Vec::new(),
             margins: Vec::new(),
             risk: None,
+            order: None,
             ts_event: 1,
         })];
         deliver(

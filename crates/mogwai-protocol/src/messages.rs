@@ -2453,7 +2453,36 @@ pub struct AccountState {
     /// builds from the same tree as the venue, so no decoder predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<crate::risk::RiskState>,
+    /// Where this capture sits among every capture of its ledger, pull and
+    /// push alike. `None` only on the preview `GET /account` answers for an
+    /// account nobody has opened, which belongs to no ledger.
+    ///
+    /// This, not `ts_event`, is what orders account snapshots. A pull is
+    /// stamped on the venue clock and a push on its boat's clock, two sockets
+    /// of one ledger ride boats of different speeds, and two different captures
+    /// can share a stamp; `reference/clock.md` says the axes are ordered by
+    /// sequence, and this is that sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<SnapshotOrder>,
     pub ts_event: u64,
+}
+
+/// The venue-owned order of one account capture: which ledger it was taken
+/// from, and how many captures of that ledger preceded it.
+///
+/// `ledger` is the ledger's identity namespace, the random per-ledger token the
+/// venue already mints into every id it issues. It names a ledger and orders
+/// nothing: two ledgers have no succession a consumer could read off them,
+/// which is why the upgrade response names the ledger a socket boarded (see
+/// [`crate::http::LEDGER_HEADER`]) rather than leaving the consumer to infer
+/// it. `revision` is assigned under the ledger's own lock at capture, so within
+/// one ledger it is total and increasing; gaps are normal, since a capture may
+/// be discarded, superseded or dropped by havoc before it reaches anyone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotOrder {
+    pub ledger: String,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

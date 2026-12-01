@@ -711,7 +711,18 @@ pub struct Engine {
     /// local, so no id this ledger mints depends on another account's
     /// traffic. Nothing orders by these strings: the paths that walk the book
     /// order positions by `PositionState::opened`.
+    ///
+    /// It is also the ledger's identity on every account capture, as
+    /// `SnapshotOrder::ledger`: the one token that is per ledger, minted before
+    /// the ledger serves anything, and never reused. An engine with no
+    /// namespace is a preview of a ledger nobody opened, and its captures carry
+    /// no order at all.
     id_namespace: Option<String>,
+    /// Captures of this ledger taken so far: the `SnapshotOrder::revision`
+    /// the next one is stamped with. Advanced inside `snapshot`, which takes
+    /// `&mut self`, so it runs under whatever lock serializes this ledger and
+    /// the order it assigns is the order the captures were taken in.
+    snapshot_revision: u64,
     venue_order_seq: u64,
     trade_seq: u64,
     position_seq: u64,
@@ -2241,6 +2252,7 @@ impl Engine {
             fills: Vec::new(),
             armed: VecDeque::new(),
             id_namespace: None,
+            snapshot_revision: 0,
             venue_order_seq: 0,
             trade_seq: 0,
             position_seq: 0,
@@ -2270,7 +2282,20 @@ impl Engine {
     ///
     /// Called by the venue on a freshly built engine, before it has minted
     /// anything; see the `id_namespace` field for why the venue owes it.
+    ///
+    /// # Panics
+    ///
+    /// On a namespace longer than `mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN`
+    /// or outside ASCII alphanumerics. The namespace rides every account frame
+    /// as the ledger's name, and the frame-size bound charges it at that cap
+    /// and one byte per character; a longer one would void the bound.
     pub fn set_id_namespace(&mut self, namespace: String) {
+        assert!(
+            namespace.len() <= mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
+                && namespace.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+            "a ledger namespace is at most {} ASCII alphanumerics, got {namespace:?}",
+            mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
+        );
         self.id_namespace = Some(namespace);
     }
 

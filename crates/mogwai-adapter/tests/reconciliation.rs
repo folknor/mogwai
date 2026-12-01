@@ -652,7 +652,8 @@ async fn a_stop_report_carries_its_trigger_price_and_status() {
 fn margin_account_json(ts_event: u64, locked: &str, free: &str) -> String {
     let position = common::position_json("1", "100.00");
     let body = format!(
-        r#"{{"clock":"venue","account":{{"account_id":"MOGWAI-001","balances":[{{"currency":"USDT","total":"10000","free":"{free}","locked":"{locked}"}}],"positions":[{position}],"margins":[{{"symbol":"BTCUSDT","currency":"USDT","initial":"100","maintenance":"200"}}],"risk":{{"equity":"10000","peak_equity":"10000","day_open_equity":"10000"}},"ts_event":{ts_event}}},"sweep_passes":[]}}"#
+        r#"{{"clock":"venue","account":{{"account_id":"MOGWAI-001","balances":[{{"currency":"USDT","total":"10000","free":"{free}","locked":"{locked}"}}],"positions":[{position}],"margins":[{{"symbol":"BTCUSDT","currency":"USDT","initial":"100","maintenance":"200"}}],"risk":{{"equity":"10000","peak_equity":"10000","day_open_equity":"10000"}},"order":{{"ledger":"{ledger}","revision":{ts_event}}},"ts_event":{ts_event}}},"sweep_passes":[]}}"#,
+        ledger = common::STUB_LEDGER,
     );
     if let Err(err) = serde_json::from_str::<mogwai_protocol::http::AccountSnapshot>(&body) {
         panic!("the margin account body is not an AccountSnapshot: {err}: {body}");
@@ -718,6 +719,95 @@ fn margin_view(
         balance.free.as_decimal(),
     );
     (account, row, triple)
+}
+
+/// A host that keeps its cache across a ledger replacement is handed the
+/// replacement, and the replacement clears what only the old ledger had.
+///
+/// The old ledger reported USDT and a BTCUSDT margin row; the new one, opened
+/// on a reset, reports nothing at all and is stamped behind the old one, the
+/// two clocks a pull and a push run on. Before the snapshot order the
+/// reconnect pull was either refused as stale by the stamp watermark or, if
+/// admitted, upserted nothing - so the host kept the old ledger's 10 000 USDT
+/// and its margin row indefinitely.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a real TCP listener; run in a socket-capable environment"]
+async fn a_replaced_ledger_clears_what_the_old_one_left_in_the_cache() {
+    let state = Arc::new(StubState::default());
+    *state
+        .instruments_body
+        .lock()
+        .expect("instruments body mutex") = Some(perpetual_instruments_json());
+    *state.account_body.lock().expect("account body mutex") =
+        Some(margin_account_json(12, "350", "9650"));
+    let base_url = bound_stub(Arc::clone(&state)).await;
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (sink_tx, mut sink_rx) = unbounded_channel();
+    replace_exec_event_sender(sink_tx);
+    let config = mogwai_adapter::MogwaiExecClientConfig {
+        account_id: nautilus_model::identifiers::AccountId::from("MOGWAI-001"),
+        account_type: nautilus_model::enums::AccountType::Margin,
+        base_url,
+        ..mogwai_adapter::MogwaiExecClientConfig::default()
+    };
+    let core = nautilus_live::ExecutionClientCore::new(
+        TraderId::from(mogwai_adapter::DEFAULT_TRADER_ID),
+        ClientId::from("MOGWAI-EXEC"),
+        *mogwai_adapter::MOGWAI_VENUE,
+        nautilus_model::enums::OmsType::Netting,
+        config.account_id,
+        config.account_type,
+        None,
+        Rc::clone(&cache),
+    );
+    let mut client =
+        mogwai_adapter::MogwaiExecutionClient::new(core, config).expect("exec client builds");
+    client.start().expect("exec client starts");
+    common::connect_seeding_account(&mut client, &cache, &mut sink_rx).await;
+    let (_, row, triple) = margin_view(&cache);
+    assert!(
+        row.is_some(),
+        "the premise: the old ledger's margin row is cached"
+    );
+    assert_eq!(triple.0, Decimal::from(10_000));
+
+    client.stop().expect("exec client stops");
+    *state.ledger.lock().expect("ledger mutex") = Some("next".to_owned());
+    let empty = r#"{"clock":"venue","account":{"account_id":"MOGWAI-001","balances":[],"positions":[],"risk":{"equity":"0","peak_equity":"0","day_open_equity":"0"},"order":{"ledger":"next","revision":1},"ts_event":3},"sweep_passes":[]}"#;
+    serde_json::from_str::<mogwai_protocol::http::AccountSnapshot>(empty)
+        .expect("the replacement body is an AccountSnapshot");
+    *state.account_body.lock().expect("account body mutex") = Some(empty.to_owned());
+
+    // The host's own application path, which the connect waits on.
+    let apply = async {
+        match common::next_exec_event(
+            &mut sink_rx,
+            Duration::from_secs(2),
+            "the replacement AccountState the reconnect pulls",
+        )
+        .await
+        {
+            nautilus_common::messages::ExecutionEvent::Account(event) => {
+                cache
+                    .borrow_mut()
+                    .update_account_state(&event)
+                    .expect("the host applies the replacement");
+            }
+            other => panic!("expected the replacement AccountState, got {other:?}"),
+        }
+    };
+    let (connect, ()) =
+        common::connect_with_deadline(async { tokio::join!(client.connect(), apply) }).await;
+    connect.expect("the reconnect onto the replaced ledger succeeds");
+
+    let (_, row, triple) = margin_view(&cache);
+    assert_eq!(
+        triple,
+        (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO),
+        "the old ledger's USDT is zeroed, not left at its old value"
+    );
+    assert_eq!(row, None, "the old ledger's margin row is cleared");
 }
 
 /// The node's startup initializers leave a venue-reported margin account as

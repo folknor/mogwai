@@ -178,6 +178,17 @@ pub const BOUNDARY_REFUSAL_BYTES: usize = ORDER_EVENT_MAX_BYTES;
 /// fixed. `the_risk_state_bound_covers_a_maximal_state` brackets it.
 pub const RISK_STATE_MAX_BYTES: usize = 1024;
 
+/// The longest ledger name a [`crate::SnapshotOrder`] may carry. The venue's
+/// namespaces are 13 base36 characters, and `mogwai_engine::Engine` refuses a
+/// namespace longer than this or outside ASCII alphanumerics, which is what
+/// lets the term below charge it at one byte per character.
+pub const MAX_LEDGER_NAME_LEN: usize = 13;
+
+/// Upper bound on the `,"order":{"ledger":"…","revision":N}` member of one
+/// `AccountState`: 34 bytes of keys and punctuation, the ledger name at its
+/// cap, and a twenty-digit `u64`.
+pub const SNAPSHOT_ORDER_MAX_BYTES: usize = 34 + MAX_LEDGER_NAME_LEN + 20;
+
 /// Upper bound on one serialized `AccountState`: the envelope plus every
 /// balance and position row the book currently carries, plus the risk state a
 /// policed account carries on every frame.
@@ -204,9 +215,14 @@ pub const RISK_STATE_MAX_BYTES: usize = 1024;
 /// Every other string bounded in this module is a bare `String` or `Arc<str>`
 /// whose contents are capped in length and not in alphabet, so it keeps the
 /// factor.
+///
+/// The capture's `order` is charged at [`SNAPSHOT_ORDER_MAX_BYTES`], always,
+/// for the same reason risk is: a preview omits it, and over-reserving that
+/// case is the safe direction.
 #[must_use]
 pub fn account_state_max_bytes(shape: &BookShape) -> usize {
     144 + MAX_ACCOUNT_ID_LEN
+        + SNAPSHOT_ORDER_MAX_BYTES
         + RISK_STATE_MAX_BYTES
         + shape.balances * BALANCE_ROW_MAX_BYTES
         + shape.positions * POSITION_ROW_MAX_BYTES
@@ -641,6 +657,10 @@ mod tests {
             positions: Vec::new(),
             margins: Vec::new(),
             risk: Some(maximal_risk_state()),
+            order: Some(crate::SnapshotOrder {
+                ledger: "Z".repeat(MAX_LEDGER_NAME_LEN),
+                revision: u64::MAX,
+            }),
             ts_event: u64::MAX,
         });
         let bytes = serde_json::to_vec(&empty).unwrap().len();
@@ -654,6 +674,10 @@ mod tests {
             positions: vec![maximal_position(); ROWS],
             margins: vec![maximal_margin(); ROWS],
             risk: Some(maximal_risk_state()),
+            order: Some(crate::SnapshotOrder {
+                ledger: "Z".repeat(MAX_LEDGER_NAME_LEN),
+                revision: u64::MAX,
+            }),
             ts_event: u64::MAX,
         });
         let shape = BookShape {

@@ -342,6 +342,7 @@ level and inside `account` alike:
 {"clock":"venue",
  "account":{"account_id":"WYRD-01","balances":[...],"positions":[],
             "risk":{"equity":"10000","peak_equity":"10000","day_open_equity":"10000"},
+            "order":{"ledger":"0k3v9x2m1qz7a","revision":4},
             "ts_event":7},
  "sweep_passes":[{"symbol":"MNQ","completed":3}]}
 ```
@@ -354,6 +355,25 @@ stamp from one boat and a push from a later-placed boat is ahead of the pull,
 stamp from the newest and it is behind. No choice keeps a cross-clock
 monotonicity promise, so the answer says which clock it used and a consumer
 orders pulls against pushes by sequence.
+
+That sequence is `account.order`, carried by the pull and by every pushed
+`AccountState` alike: `ledger` names the ledger the capture was taken from (the
+same random namespace the venue mints into that ledger's ids), and `revision`
+counts the captures of that ledger, so a later capture always has a larger one.
+Gaps are normal. Two ledgers have no order between them: a reset or a TTL
+collection mints a new name, not a larger number. `order` is absent only on the
+preview of an account nobody has opened.
+
+Which ledger a socket boarded is named on its upgrade response, in the
+`x-mogwai-ledger` header, because a pull read afterwards looks the account up
+by name and can meet a replacement another socket made. A socket that wants
+account state names the ledger it already holds a whole view of in the
+`established` query key, empty for none; when the ledger it boards differs, the
+venue sends it one ordinary capture once it is bound. That is how a consumer
+that redialled onto a reset or collected ledger learns the replacement without
+placing an order. The capture is subject to havoc like any frame, and a socket
+naming the ledger it boards gets nothing, so a reconnect does not heal an
+account update a `DropNextAccountUpdate` was armed to lose.
 
 `account.risk` is always present on this answer, policed or not. It publishes
 equity, the ratcheted peak, the day's opening equity, whatever

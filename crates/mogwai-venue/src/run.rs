@@ -112,6 +112,13 @@ pub(crate) struct Account {
     /// the producer's ledger - the replaced ledger's own evicted incumbents,
     /// or nobody, never the successor.
     pub(crate) ledger: u64,
+    /// The ledger's identity namespace, the same string its engine stamps into
+    /// every id and every account capture's `SnapshotOrder::ledger`. Kept here
+    /// as well so the upgrade can name the boarded ledger to the consumer
+    /// without taking the engine lock. `ledger` above is the run-local number
+    /// the venue routes by; this is the name a consumer, which may outlive the
+    /// run, can compare.
+    pub(crate) namespace: String,
     pub(crate) engine: AsyncMutex<Engine>,
     /// The rules this account is enforced under, and what enforcing them has
     /// cost so far.
@@ -884,10 +891,11 @@ impl Run {
         if let Some(existing) = accounts.get(account_id.as_str()) {
             return Arc::clone(existing);
         }
+        let namespace = self.ledger_namespace();
         let mut engine = self.engine_from_account_opening_terms(
             account_id,
             self.account_opening_terms.opening_balances.clone(),
-            Some(self.ledger_namespace()),
+            Some(namespace.clone()),
         );
         // Opened with whatever the operator has armed - venue-wide, and against
         // this account by name before it existed - so this ledger is
@@ -909,6 +917,7 @@ impl Run {
         let minted = Arc::new(Account {
             account_id: account_id.clone(),
             ledger: self.next_ledger(),
+            namespace,
             engine: AsyncMutex::new(engine),
             // `minted_policy` is unpoliced today: an account nobody stated
             // rules for is enforced against nothing, which is what every
@@ -1498,11 +1507,9 @@ impl Run {
             });
         }
         let opening = opening_equity(&balances, &policy);
-        let mut engine = self.engine_from_account_opening_terms(
-            account_id,
-            balances,
-            Some(self.ledger_namespace()),
-        );
+        let namespace = self.ledger_namespace();
+        let mut engine =
+            self.engine_from_account_opening_terms(account_id, balances, Some(namespace.clone()));
         // Under the `accounts` lock this call already holds, in the same lock
         // order `Run::arm` takes, so an arm racing this open lands in exactly
         // one of the two paths.
@@ -1518,6 +1525,7 @@ impl Run {
         let opened = Arc::new(Account {
             account_id: account_id.clone(),
             ledger: self.next_ledger(),
+            namespace,
             engine: AsyncMutex::new(engine),
             // Anchored at the opening balance rather than at the first
             // observed equity: a trailing floor is stated relative to what
@@ -2507,6 +2515,7 @@ pub(crate) mod tests {
                 positions: vec![],
                 margins: vec![],
                 risk: None,
+                order: None,
                 ts_event: 1,
             })),
             Audience::Account(id) if id == &account

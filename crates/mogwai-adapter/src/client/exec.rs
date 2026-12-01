@@ -42,13 +42,14 @@ use nautilus_model::{
         AccountState as NautilusAccountState, OrderAccepted, OrderCancelRejected, OrderCanceled,
         OrderDeniedReason, OrderEventAny, OrderExpired, OrderFilled, OrderModifyRejected,
         OrderRejected, OrderSubmitted, OrderTriggered, OrderUpdated,
+        account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, Venue, VenueOrderId,
     },
     orders::Order,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, MarginBalance, currency::Currency},
+    types::{AccountBalance, MarginBalance, Money, currency::Currency},
 };
 use nautilus_network::http::HttpClient;
 use rust_decimal::Decimal;
@@ -65,7 +66,7 @@ use crate::{
         track_task, wait_connected,
     },
     convert,
-    lifecycle::{HttpQuota, WsConnectionConfig, run_ws_connection},
+    lifecycle::{DialLedger, HttpQuota, WsConnectionConfig, run_ws_connection},
 };
 
 const ACCOUNT_REGISTRATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -717,30 +718,130 @@ impl MogwaiExecutionClient {
         }
     }
 
-    /// Block until the runner has drained the forwarded AccountState and the
-    /// cache holds the account row, or the timeout elapses. The forward only
-    /// queues an event; this proves the row is present before connect() returns
-    /// so the first order is not worked against an unknown account.
-    async fn await_account_registered(&self) -> anyhow::Result<()> {
+    /// Pull the account of the ledger the live dial boarded, forward it, and
+    /// block until nautilus has applied it - the account row `connect` promises
+    /// before it returns.
+    ///
+    /// After the dial, not before it, because the upgrade is what can replace
+    /// the ledger: under `reset_account_on_reconnect` a pull taken first read
+    /// the ledger the upgrade then discarded. And checked against the dial,
+    /// because the pull looks the account up by name, so a replacement another
+    /// socket makes in between hands it a ledger this dial was never served
+    /// on; that replacement evicts this dial as well, so the answer is to fail
+    /// the connect, which a host retries, rather than to apply either view.
+    ///
+    /// A `connect` that runs while the host still holds an older ledger's row
+    /// forwards the pull as a replacement - completeness flag and zero rows,
+    /// see `ExecState::admit_account_snapshot` - which is how a host that kept
+    /// its cache across a reset is told the old ledger's currencies are gone.
+    ///
+    /// Forwarding only queues an event, which the runner applies to the cache
+    /// asynchronously; the wait proves application by the event's own id, so
+    /// a row left by an earlier connect cannot satisfy it. It depends on the
+    /// host applying account events while connect is still pending; since 0.69
+    /// `LiveNode` does so under both `start()` and `run()`, which share one
+    /// exec-connect path. A degraded pull is applied and connect succeeds: one
+    /// currency nautilus cannot represent must not refuse a host forever. The
+    /// replacement then stays owed, and the next dial names no established
+    /// ledger, so the venue offers a capture again.
+    ///
+    /// The pull bypasses the `HavocFilter` that pushed frames pass through, by
+    /// design: it is a point-in-time query, not a tape frame. The internal
+    /// redial runs no pull at all; it names the ledger it holds on the upgrade,
+    /// and the venue sends a capture only when the ledger boarded differs - so
+    /// an update lost on a ledger the host already knows stays lost, which is
+    /// what an armed `DropNextAccountUpdate` asks for. See the reattach comment
+    /// in `lifecycle.rs`.
+    ///
+    /// Every failure is fatal. Warn-and-continue would silently recreate the
+    /// first-fill cache miss this pull exists to eliminate.
+    ///
+    /// Returns the dial it confirmed against; the caller re-checks it with
+    /// `dial_still_live` while opening the delivery barrier.
+    async fn establish_account(&self, http_base_url: &str) -> anyhow::Result<u64> {
+        let dial = lock_recover(&self.state, "exec state").account.dials;
+        let state = fetch_account(
+            &self.http,
+            &self.http_quota,
+            http_base_url,
+            self.config.account_id,
+        )
+        .await
+        .context("initial account snapshot")?;
+        note_account_label(&state, self.config.account_id);
+        {
+            let mirror = lock_recover(&self.state, "exec state");
+            let pulled = state.order.as_ref().map(|order| order.ledger.as_str());
+            ensure!(
+                Self::dial_still_live(&mirror.account, dial)
+                    && pulled.is_some()
+                    && pulled == mirror.account.bound.as_deref(),
+                "account {} changed ledger while connecting (the pull read {:?}, the socket boarded \
+                 {:?}); another connection replaced it, so retry",
+                self.config.account_id,
+                pulled,
+                mirror.account.bound,
+            );
+        }
+        let Some((event_id, admitted)) = handle_account_state(&state, &self.exec_context()) else {
+            // Refused as not newer: the host already holds this capture or a
+            // later one of the same ledger, from an earlier connect whose own
+            // wait proved it applied. Nothing is owed.
+            // Sound only against a capture an earlier wait saw nautilus apply;
+            // `applied` moves at enqueue and proves nothing about the cache.
+            let mirror = lock_recover(&self.state, "exec state");
+            if let (Some(order), Some((ledger, revision))) =
+                (&state.order, &mirror.account.confirmed)
+                && ledger == &order.ledger
+                && *revision >= order.revision
+            {
+                return Ok(dial);
+            }
+            anyhow::bail!(
+                "the initial account snapshot for {} was refused; see the warning above",
+                self.config.account_id
+            );
+        };
         let deadline = tokio::time::Instant::now() + ACCOUNT_REGISTRATION_TIMEOUT;
         loop {
-            if self
+            let applied = self
                 .core
                 .cache()
                 .account_owned(&self.core.account_id)
-                .is_some()
-            {
-                return Ok(());
+                .is_some_and(|account| account.events().iter().any(|e| e.event_id == event_id));
+            if applied {
+                if let Some(order) = &state.order {
+                    lock_recover(&self.state, "exec state").account.confirmed =
+                        Some((order.ledger.clone(), order.revision));
+                }
+                break;
             }
             if tokio::time::Instant::now() >= deadline {
+                // Not applied, so the host does not hold the view this adapter
+                // would otherwise claim: the next dial must still ask for it,
+                // and no later connect may take this capture as confirmed.
+                let mut mirror = lock_recover(&self.state, "exec state");
+                if admitted == Admitted::Replacement {
+                    mirror.account.established = None;
+                }
+                mirror.account.applied = None;
                 anyhow::bail!(
-                    "account {} not registered after {:?}",
+                    "account {} not applied after {:?}",
                     self.core.account_id,
                     ACCOUNT_REGISTRATION_TIMEOUT
                 );
             }
             tokio::time::sleep(ACCOUNT_REGISTRATION_POLL).await;
         }
+        Ok(dial)
+    }
+
+    /// Whether the dial a connect confirmed its account against is still the
+    /// one in use and still open. Asked under the exec-state guard, by the
+    /// caller that opens the delivery barrier in the same hold, so no dial can
+    /// board or drop between the answer and the release.
+    fn dial_still_live(account: &AccountOrder, dial: u64) -> bool {
+        account.dials == dial && account.live
     }
 
     /// Snapshot the transport pieces one venue-truth query needs, cloneable
@@ -1273,7 +1374,15 @@ impl ExecutionClient for MogwaiExecutionClient {
         // the host has stopped. This is the same ordering the sink-loss
         // retirement uses, and it is what the stray-task rule asks for by a different route:
         // the emitter a stray task holds is still perfectly able to send.
-        self.generation.store(NO_GENERATION, Ordering::Release);
+        //
+        // Under the exec-state guard, because account admission asks
+        // `ExecContext::is_live` under it and then moves the snapshot watermark
+        // and emits before releasing it; retiring outside the guard could land
+        // between that question and the emit.
+        {
+            let _guard = lock_recover(&self.state, "exec state");
+            self.generation.store(NO_GENERATION, Ordering::Release);
+        }
         abort_tasks(&self.task_handles);
         self.retire_connected_flag();
         // Drop every in-flight query waiter's sender so a report generator
@@ -1380,7 +1489,11 @@ impl ExecutionClient for MogwaiExecutionClient {
         self.next_generation += 1;
         let generation = self.next_generation;
         self.sink_dead.store(false, Ordering::Release);
-        self.generation.store(generation, Ordering::Release);
+        // Under the exec-state guard for the reason `stop` gives.
+        {
+            let _guard = lock_recover(&self.state, "exec state");
+            self.generation.store(generation, Ordering::Release);
+        }
         let http_base_url = self.config.http_base_url();
         // The execution client rides only the affine map; the tape boundary in
         // the envelope is the data client's concern.
@@ -1411,50 +1524,24 @@ impl ExecutionClient for MogwaiExecutionClient {
             )
             .await?;
         }
-        // Seed the bridge's account row before any order is worked. Pull the
-        // venue's current snapshot and forward it through the same exec dispatch
-        // an inbound AccountState frame uses, so the cache row exists before the
-        // first order's events arrive instead of erroring `account not found in
-        // cache`. Instruments are already seeded above, so any positions in the
-        // snapshot resolve their defs.
-        //
-        // Forwarding alone is necessary but not sufficient: handle_account_state
-        // only sends an ExecutionEvent::Account onto the exec channel, which the
-        // runner drains and applies to the cache asynchronously - possibly after
-        // connect() returns and the first order is worked. So we block on
-        // await_account_registered (mirroring every canonical adapter's
-        // await_account_registered) until the cache row is proven present.
-        // The wait depends on the host applying account events while connect
-        // is still pending; since 0.69 LiveNode does so under both start() and
-        // run(), which share one exec-connect path.
-        //
-        // This pull bypasses the HavocFilter that WS-pushed AccountState frames
-        // pass through, by design: the snapshot is a point-in-time query, not a
-        // tape frame, so a DropNextAccountUpdate divergence does not suppress it.
-        //
-        // Scope: this runs on connect (and so on reset/reconnect driven by
-        // nautilus, which calls connect again), never on the transport's own
-        // internal reconnect - the lifecycle reattach replays WS commands only.
-        // A pushed account update lost to a blackout spanning an internal
-        // reconnect therefore stays lost until the next snapshot any order
-        // transition pushes,
-        // deliberately; see the reattach comment in lifecycle.rs for why
-        // auto-healing it would undo an armed divergence.
-        //
-        // Failure policy: every failure is fatal. Warn-and-continue would
-        // silently recreate the first-fill cache miss this pull exists to
-        // eliminate, and there is no older venue without the route to excuse.
-        let state = fetch_account(
-            &self.http,
-            &self.http_quota,
-            &http_base_url,
-            self.config.account_id,
-        )
-        .await
-        .context("initial account snapshot")?;
-        note_account_label(&state, self.config.account_id);
-        handle_exec_message(VenueMessage::AccountState(state), &self.exec_context());
-        self.await_account_registered().await?;
+        // What the host's cache already holds for this account, seeded into the
+        // snapshot bookkeeping before anything is admitted: the currencies a
+        // ledger replacement must zero, and the latest stamp it must not fall
+        // behind. The cache can be older than this adapter - a reset client, or
+        // a host that kept its cache across a new one - so neither can be left
+        // to what this instance happens to have forwarded.
+        if let Some(account) = self.core.cache().account_owned(&self.core.account_id) {
+            let mut state = lock_recover(&self.state, "exec state");
+            state.account.currencies.extend(
+                account
+                    .balances()
+                    .keys()
+                    .map(|currency| currency.code.to_string()),
+            );
+            if let Some(last) = account.last_event() {
+                state.account.ts_floor = state.account.ts_floor.max(last.ts_event);
+            }
+        }
         let inbound_havoc = inbound_havoc(&self.config.havoc);
 
         // `ws_url` already carries the `/ws` path.
@@ -1490,9 +1577,15 @@ impl ExecutionClient for MogwaiExecutionClient {
             let ctx = pump_ctx.clone();
             let mut pump_ready = pump_ready.clone();
             async move {
-                // An `Err` means connect dropped the sender - the barrier will
-                // never open, so deliver rather than wedge the pump.
-                drop(pump_ready.wait_for(|open| *open).await);
+                // An `Err` means connect dropped the sender without opening
+                // the barrier: it failed or was cancelled before the account
+                // row was confirmed, so nothing this socket carried may reach
+                // nautilus. Fail closed. A cancelled connect leaves the
+                // generation live, which is why this cannot be left to the
+                // generation guard.
+                if pump_ready.wait_for(|open| *open).await.is_err() {
+                    return;
+                }
                 handle_exec_message(msg, &ctx);
             }
         });
@@ -1513,6 +1606,40 @@ impl ExecutionClient for MogwaiExecutionClient {
         );
         let dial_timeout = std::time::Duration::from_secs(self.config.dial_timeout_secs);
         let connected_notify = Arc::clone(&self.connected_notify);
+        // The bind callbacks write the snapshot bookkeeping only while this
+        // generation is live, checked under the same guard admission takes: a
+        // retired reader still running after an asynchronous abort must not
+        // publish its dial's ledger over the live generation's.
+        let established_state = Arc::clone(&self.state);
+        let boarded_state = Arc::clone(&self.state);
+        let closed_state = Arc::clone(&self.state);
+        let boarded_generation = Arc::clone(&self.generation);
+        let closed_generation = Arc::clone(&self.generation);
+        let dial_ledger = DialLedger {
+            established: Box::new(move || {
+                lock_recover(&established_state, "exec state")
+                    .account
+                    .established
+                    .clone()
+                    .unwrap_or_default()
+            }),
+            boarded: Box::new(move |ledger| {
+                let mut state = lock_recover(&boarded_state, "exec state");
+                if boarded_generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                state.account.bound = Some(ledger);
+                state.account.dials += 1;
+                state.account.live = true;
+            }),
+            closed: Box::new(move || {
+                let mut state = lock_recover(&closed_state, "exec state");
+                if closed_generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                state.account.live = false;
+            }),
+        };
         let reader_handle = tokio::spawn(async move {
             run_ws_connection(
                 WsConnectionConfig {
@@ -1526,6 +1653,7 @@ impl ExecutionClient for MogwaiExecutionClient {
                     identity,
                     dial_timeout,
                     sink_dead: Some(sink_dead),
+                    ledger: Some(dial_ledger),
                 },
                 Some(cmd_rx),
                 exec_command_to_client_message,
@@ -1575,6 +1703,13 @@ impl ExecutionClient for MogwaiExecutionClient {
         });
 
         track_task(&self.task_handles, reader_handle);
+        let mut unfinished = UnfinishedConnect {
+            generation: Arc::clone(&self.generation),
+            state: Arc::clone(&self.state),
+            tasks: Arc::clone(&self.task_handles),
+            connected: Arc::clone(&self.connected),
+            finished: false,
+        };
         // See MogwaiDataClient::connect: a timed-out connect must abort the
         // just-spawned reader and clear the stale handle/ws_cmd so a retry does
         // not orphan the first task racing on the shared `connected` flag.
@@ -1593,9 +1728,9 @@ impl ExecutionClient for MogwaiExecutionClient {
         }
         // The post-bind reseed. Binding is what registers an unconfigured symbol
         // venue-side, so the pre-dial seed above cannot have carried its def;
-        // only a read after the socket is up can. The pre-dial seed and the
-        // account snapshot keep their order deliberately - the snapshot resolves
-        // against configured defs and must stay ahead of the socket.
+        // only a read after the socket is up can, and it runs before the
+        // account pull below so the pull's positions and margin rows resolve
+        // against every def the bind registered.
         if let Err(err) = seed_instruments(
             &self.http,
             &self.http_quota,
@@ -1612,11 +1747,49 @@ impl ExecutionClient for MogwaiExecutionClient {
             self.ws_cmd = None;
             return Err(err);
         }
-        if delivery_ready.send(true).is_err() {
-            // No receiver: the pump task is already gone, so there is nothing
-            // held behind the barrier to release.
-            tracing::debug!("released the delivery barrier with no pump listening");
+        // The account row, from the ledger this dial actually boarded, applied
+        // before anything the socket sent is let through. Same teardown on
+        // failure, with the generation retired first so nothing the pump still
+        // holds can reach nautilus once the barrier's sender is gone.
+        //
+        // The release itself happens under the exec-state guard, after the
+        // dial is checked again in the same hold: a dial that dropped, or was
+        // replaced by one boarding another ledger, while the pull was being
+        // applied fails the connect instead of opening the pump onto it.
+        let released = match self.establish_account(&http_base_url).await {
+            Ok(dial) => {
+                let mirror = lock_recover(&self.state, "exec state");
+                if Self::dial_still_live(&mirror.account, dial) {
+                    if delivery_ready.send(true).is_err() {
+                        // No receiver: the pump task is already gone, so there
+                        // is nothing held behind the barrier to release.
+                        tracing::debug!("released the delivery barrier with no pump listening");
+                    }
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "the connection to {} dropped or redialled while its account was being \
+                         applied; retry",
+                        self.config.account_id
+                    ))
+                }
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = released {
+            {
+                let mut mirror = lock_recover(&self.state, "exec state");
+                self.generation.store(NO_GENERATION, Ordering::Release);
+                // Whatever this connect recorded as held was never confirmed
+                // to a connect that succeeded; the next dial must ask again.
+                mirror.account.established = None;
+            }
+            abort_tasks(&self.task_handles);
+            self.retire_connected_flag();
+            self.ws_cmd = None;
+            return Err(err);
         }
+        unfinished.finished = true;
         self.core.set_connected();
         Ok(())
     }
@@ -2821,6 +2994,19 @@ impl ExecContext {
     /// The guarantee is therefore "sink closure observed at an emission
     /// boundary retires the generation", not continuous detection. A receiver
     /// that closes between two emissions is seen at the next one.
+    /// Whether this context may still emit: it owns no generation, or the one
+    /// it owns is live. Asked under the `ExecState` guard before an account
+    /// snapshot moves the watermark, so a retired task's frame cannot advance
+    /// it over a capture nautilus never received. `stop` retires the
+    /// generation under that same guard, which is what makes the answer hold
+    /// until the emit. The one retirement outside it is sink loss observed by
+    /// some other emit; that ends the run, so a watermark it leaves advanced
+    /// has nothing left to mislead.
+    fn is_live(&self) -> bool {
+        self.epoch
+            .is_none_or(|epoch| self.generation.load(Ordering::Acquire) == epoch)
+    }
+
     fn emit(&self, send: impl FnOnce(&ExecutionEventEmitter)) {
         let Some(epoch) = self.epoch else {
             // Owns no generation. It may speak - `dispatch_order` swallows a
@@ -2868,14 +3054,10 @@ impl ExecContext {
 #[derive(Debug, Default)]
 struct ExecState {
     orders: HashMap<ClientOrderId, OrderRecord>,
-    /// `ts_event` of the last account snapshot forwarded to nautilus.
-    ///
-    /// Snapshots must apply in venue order, not arrival order: nautilus applies
-    /// account states in arrival order with no staleness guard of its own, so
-    /// an older snapshot delivered late by reorder or duplicate havoc would
-    /// overwrite newer balances and stay wrong until the next fill-driven
-    /// snapshot - which may never come. `handle_account_state` skips any
-    /// snapshot below this watermark.
+    /// Where the account row stands against the venue's own snapshot order:
+    /// which ledger the live dial boarded, which ledger the host holds a whole
+    /// view of, and the last capture of it that was applied. See
+    /// [`AccountOrder`].
     ///
     /// There is deliberately no position mirror behind this watermark any more.
     /// One existed to serve `generate_position_status_reports`, and it was that
@@ -2884,7 +3066,7 @@ struct ExecState {
     /// answer to a question the venue already answers - and mogwai's own
     /// `DropNextAccountUpdate` divergence exists to make exactly that copy
     /// wrong.
-    account_ts_last: UnixNanos,
+    account: AccountOrder,
     /// Which legs went out under which `order_list_id`, so a group refusal that
     /// names only the list can be answered per leg.
     ///
@@ -2905,6 +3087,98 @@ struct ExecState {
 /// trip, and small enough that the memory is a rounding error.
 const REMEMBERED_GROUPS: usize = 64;
 
+/// Tears down a connect that did not finish, including one its caller
+/// cancelled by dropping the future - nautilus wraps execution connect in a
+/// timeout, and a drop skips every explicit failure branch. Without it a
+/// cancelled connect left the reader and writer running under a live
+/// generation behind a pump that now discards every inbound frame: orders
+/// still went out, and their events reached nobody.
+struct UnfinishedConnect {
+    generation: Arc<AtomicU64>,
+    state: Arc<Mutex<ExecState>>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// The flag `is_connected` reads, which the dial raised before the
+    /// account pull; lowered here because the aborted lifecycle task never
+    /// reaches the teardown that would.
+    connected: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl Drop for UnfinishedConnect {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut state = lock_recover(&self.state, "exec state");
+            self.generation.store(NO_GENERATION, Ordering::Release);
+            // Nothing this connect recorded as held was confirmed to a
+            // connect that succeeded; the next dial must ask again.
+            state.account.established = None;
+        }
+        abort_tasks(&self.tasks);
+        self.connected.store(false, Ordering::Release);
+    }
+}
+
+/// The account row's position in the venue's snapshot order. Every field is
+/// read and written under the `ExecState` guard, together with the emit, so
+/// admission order and the order nautilus receives frames in agree.
+#[derive(Debug, Default)]
+struct AccountOrder {
+    /// The ledger the live dial's upgrade response named, recorded by the
+    /// lifecycle before that dial's first frame is read. `None` before any
+    /// dial.
+    bound: Option<String>,
+    /// Bumped on every dial, so `connect` can tell that the dial it pulled
+    /// against is still the one in use when its pull has been applied.
+    dials: u64,
+    /// Whether the dial `bound` names is still open: set when it boards,
+    /// cleared when it drops. A connect confirming its pull against a dial
+    /// that dropped and has not yet been replaced would otherwise pass the
+    /// `dials` check.
+    live: bool,
+    /// The ledger the host holds a whole view of, as far as this adapter has
+    /// sent one. Named on each dial's upgrade so the venue can offer a capture
+    /// of a different ledger. `connect` clears it again if its pull is never
+    /// observed applied.
+    established: Option<String>,
+    /// The last whole capture admitted and handed to nautilus: its ledger and
+    /// revision. Moves at enqueue.
+    applied: Option<(String, u64)>,
+    /// The last capture a `connect` saw nautilus actually apply, by its event
+    /// id in the cache. The only thing a later connect may treat as already
+    /// held when its own pull is refused as not newer.
+    confirmed: Option<(String, u64)>,
+    /// Every currency the host may hold a balance row for: the ones this
+    /// adapter forwarded, and the ones `connect` found in the host's cache. A
+    /// replacement carries a zero row for each it omits. Kept as a superset on
+    /// purpose; a zero row for a currency the host has already zeroed is a
+    /// no-op.
+    currencies: std::collections::BTreeSet<String>,
+    /// The latest `ts_event` handed to nautilus for this account, which a
+    /// forwarded frame's stamp is floored at. Nautilus lets a completeness flag
+    /// zero omitted currencies only on an event no older than the last one it
+    /// applied, and the venue's stamps run on more than one clock, so a
+    /// replacement stamped by the venue clock behind a boat-stamped push would
+    /// otherwise degrade to an upsert. Seeded from the host's cache by
+    /// `connect`, since the cache can be older than this adapter.
+    ts_floor: UnixNanos,
+}
+
+/// How an admitted account snapshot is forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admitted {
+    /// Some rows could not be represented: forwarded as an upsert, watermark
+    /// left where it was.
+    Degraded,
+    /// A whole capture of the ledger the host already holds.
+    Whole,
+    /// A whole capture of a ledger the host holds no whole view of: forwarded
+    /// with the completeness flag and zero rows for omitted currencies.
+    Replacement,
+}
+
 impl ExecState {
     fn remember_group(&mut self, order_list_id: String, members: Vec<ClientOrderId>) {
         self.groups.retain(|(id, _)| id != &order_list_id);
@@ -2914,38 +3188,82 @@ impl ExecState {
         }
     }
 
-    /// Decides an arriving account snapshot against the staleness watermark and
-    /// moves the watermark. Returns whether the snapshot should be forwarded.
+    /// Decides an arriving account snapshot against the venue's snapshot order
+    /// and moves the watermark. Returns `None` to refuse it, or how to forward
+    /// it.
     ///
-    /// Nautilus applies account states in arrival order with no staleness guard
-    /// of its own, so an older snapshot delivered late by reorder or duplicate
+    /// Nautilus applies account states in arrival order, and its own
+    /// `ts_event >= last` comparison decides only whether a completeness flag
+    /// may zero omitted currencies - an older snapshot still upserts every row
+    /// it carries. So an older snapshot delivered late by reorder or duplicate
     /// havoc would overwrite newer balances and stay wrong until the next
-    /// fill-driven one, which may never come. Anything below the watermark is
-    /// therefore refused; equal-ts duplicates pass and re-apply idempotently.
+    /// fill-driven one, which may never come. Order is the capture's
+    /// `SnapshotOrder`, never its stamp: a pull is stamped on the venue clock
+    /// and a push on its boat's, and two different captures can share a stamp.
     ///
-    /// The watermark advances only over a snapshot that arrived whole - the
-    /// frontier rule, that a cursor may not advance over work whose success the
-    /// same expression did not check. `handle_account_state` builds its balances
-    /// and margins with `filter_map`s that drop a row they cannot represent (an
-    /// unknown currency, an amount that will not fit `Money`, a `locked + free
-    /// != total` that `AccountBalance` refuses), each a warning rather than a
-    /// failure. Advancing unconditionally meant a snapshot that lost half its
-    /// balances still retired every earlier one, and a well-formed snapshot
-    /// arriving late was then refused as stale while the account row kept the
-    /// degraded state.
-    fn admit_account_snapshot(&mut self, ts_event: UnixNanos, whole: bool) -> bool {
-        if ts_event < self.account_ts_last {
+    /// The rules, each one a case the stamp got wrong:
+    ///
+    /// - A frame of any ledger but the one the live dial boarded is refused. A
+    ///   retired dial's frames can still be in the pump, or flushed into it
+    ///   from held havoc at disconnect, and a namespace never seen before says
+    ///   nothing about succeeding the one applied - only the dial's upgrade
+    ///   response names the ledger it was served on.
+    /// - Within that ledger a revision at or below the last whole one applied
+    ///   is refused. Equal is a duplicate, the same capture twice.
+    /// - The watermark advances only over a snapshot that arrived whole - the
+    ///   frontier rule, that a cursor may not advance over work whose success
+    ///   the same expression did not check. `handle_account_state` drops a row
+    ///   it cannot represent with a warning, and a degraded snapshot is still
+    ///   forwarded, because a partial view beats none; it just does not claim
+    ///   the ground a whole one would, so a well-formed earlier capture can
+    ///   still supersede it.
+    /// - A whole snapshot of a ledger the host holds no whole view of is a
+    ///   replacement: it carries nautilus's completeness flag and zero rows
+    ///   for every currency the host may still hold, so a currency only the
+    ///   old ledger had is cleared rather than left at its old value. A
+    ///   degraded one cannot be, since a row it failed to convert would be
+    ///   zeroed as though the venue had omitted it; the replacement stays
+    ///   owed until a whole one lands.
+    fn admit_account_snapshot(
+        &mut self,
+        order: Option<&mogwai_protocol::SnapshotOrder>,
+        whole: bool,
+    ) -> Option<Admitted> {
+        let Some(order) = order else {
             tracing::warn!(
-                ts_event = ts_event.as_u64(),
-                last_applied = self.account_ts_last.as_u64(),
-                "dropping stale account snapshot: older than the last applied one"
+                "dropping an account snapshot that names no ledger: only a preview of an unopened \
+                 account carries none, and a bound socket's account is always opened"
             );
-            return false;
+            return None;
+        };
+        if self.account.bound.as_deref() != Some(order.ledger.as_str()) {
+            tracing::warn!(
+                ledger = %order.ledger,
+                bound = ?self.account.bound,
+                "dropping an account snapshot of a ledger this connection is not bound to"
+            );
+            return None;
         }
-        if whole {
-            self.account_ts_last = ts_event;
+        if let Some((ledger, revision)) = &self.account.applied
+            && ledger == &order.ledger
+            && order.revision <= *revision
+        {
+            tracing::warn!(
+                revision = order.revision,
+                last_applied = revision,
+                "dropping stale account snapshot: not newer than the last applied one"
+            );
+            return None;
         }
-        true
+        if !whole {
+            return Some(Admitted::Degraded);
+        }
+        self.account.applied = Some((order.ledger.clone(), order.revision));
+        if self.account.established.as_deref() == Some(order.ledger.as_str()) {
+            return Some(Admitted::Whole);
+        }
+        self.account.established = Some(order.ledger.clone());
+        Some(Admitted::Replacement)
     }
 
     /// The group's legs, left in place.
@@ -3627,7 +3945,9 @@ fn handle_exec_message_from(msg: VenueMessage, ctx: &ExecContext, reject_origin:
                 ),
             }
         }
-        VenueMessage::AccountState(state) => handle_account_state(&state, ctx),
+        VenueMessage::AccountState(state) => {
+            handle_account_state(&state, ctx);
+        }
         VenueMessage::Heartbeat { .. } => {
             tracing::trace!("ignoring venue heartbeat on execution path");
         }
@@ -4029,7 +4349,12 @@ fn handle_order_filled(fill: &mogwai_protocol::OrderFilled, ctx: &ExecContext) {
     ctx.emit(|e| e.send_order_event(OrderEventAny::Filled(event)));
 }
 
-fn handle_account_state(state: &mogwai_protocol::AccountState, ctx: &ExecContext) {
+/// Admits and forwards one account snapshot, returning the id of the event
+/// handed to nautilus and how it was admitted, or `None` if it was refused.
+fn handle_account_state(
+    state: &mogwai_protocol::AccountState,
+    ctx: &ExecContext,
+) -> Option<(UUID4, Admitted)> {
     // The wire's account id is deliberately not compared against the configured
     // one here, and the difference matters more on this path than on the connect
     // path: this used to drop a snapshot whose label differed, so a venue and a
@@ -4123,67 +4448,98 @@ fn handle_account_state(state: &mogwai_protocol::AccountState, ctx: &ExecContext
     // the generation atomic and the sink witness, never this mutex, and the
     // send is a non-blocking enqueue, so holding it across the emit adds no
     // lock cycle.
-    let mirror = {
-        let mut mirror = lock_recover(&ctx.state, "execution state");
-        // Snapshots must forward in venue order, not arrival order: nautilus
-        // applies account states in arrival order with no staleness guard of
-        // its own, so an older snapshot delivered late by reorder/duplicate
-        // havoc would overwrite newer balances and stay wrong until the next
-        // fill-driven snapshot, which may be never. Skip any snapshot below the
-        // applied watermark. Equal-ts duplicates pass; they re-apply
-        // idempotently.
-        // A degraded snapshot is still forwarded - a partial account view beats
-        // none, and it is what the venue said - but it does not claim the
-        // ground a whole one would. See `admit_account_snapshot`.
-        let whole = balances.len() == state.balances.len() && margins.len() == state.margins.len();
-        if !mirror.admit_account_snapshot(ts_event, whole) {
-            return;
+    let mut mirror = lock_recover(&ctx.state, "execution state");
+    // Asked under the guard, before the watermark moves: a frame a retired
+    // generation's task translates would otherwise advance the watermark over
+    // a capture the emit below then refuses to send. See `ExecContext::is_live`.
+    if !ctx.is_live() {
+        return None;
+    }
+    let whole = balances.len() == state.balances.len() && margins.len() == state.margins.len();
+    let admitted = mirror.admit_account_snapshot(state.order.as_ref(), whole)?;
+    if admitted == Admitted::Degraded {
+        tracing::warn!(
+            ts_event = ts_event.as_u64(),
+            balances_kept = balances.len(),
+            balances_sent = state.balances.len(),
+            margins_kept = margins.len(),
+            margins_sent = state.margins.len(),
+            "forwarding a degraded account snapshot without advancing the staleness \
+             watermark, so a well-formed earlier capture can still supersede it"
+        );
+    }
+    let mut balances = balances;
+    let mut info = risk_info(state.risk.as_ref());
+    if admitted == Admitted::Replacement {
+        // A ledger the host holds no whole view of: every currency it may
+        // still carry from an earlier ledger gets an explicit zero row, and
+        // the frame carries nautilus's completeness flag. The rows are what
+        // make an otherwise empty frame non-empty, which is the only way a
+        // margin account routes it and clears its old margin maps - nautilus
+        // decides that before the flag adds anything. The flag covers what
+        // this adapter cannot see: a currency the host's cache holds that
+        // neither this adapter nor its `connect` scan knew of.
+        let carried: std::collections::BTreeSet<String> = balances
+            .iter()
+            .map(|balance| balance.currency.code.to_string())
+            .collect();
+        for code in mirror.account.currencies.difference(&carried) {
+            if let Ok(currency) = Currency::from_str(code) {
+                let zero = Money::zero(currency);
+                balances.push(AccountBalance::new(zero, zero, zero));
+            }
         }
-        if !whole {
-            tracing::warn!(
-                ts_event = ts_event.as_u64(),
-                balances_kept = balances.len(),
-                balances_sent = state.balances.len(),
-                margins_kept = margins.len(),
-                margins_sent = state.margins.len(),
-                "forwarding a degraded account snapshot without advancing the staleness \
-                 watermark, so a well-formed snapshot for an earlier instant can still supersede it"
-            );
-        }
-        mirror
-    };
+        info.push((
+            BALANCES_SNAPSHOT_COMPLETE_INFO_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        ));
+    }
+    mirror.account.currencies.extend(
+        balances
+            .iter()
+            .map(|balance| balance.currency.code.to_string()),
+    );
+    // Floored at the last stamp handed over. Nautilus's completeness gate
+    // compares against its own last event, and the venue's stamps run on the
+    // venue clock for a pull and on a boat clock for a push, so an unfloored
+    // replacement can sit behind a frame it supersedes. The capture's own
+    // stamp is kept in `info` whenever the floor moved it, so the event still
+    // says when the venue took it.
+    let emitted_ts = ts_event.max(mirror.account.ts_floor);
+    if emitted_ts != ts_event {
+        info.push((
+            WIRE_TS_EVENT_INFO_KEY.to_owned(),
+            serde_json::Value::from(state.ts_event),
+        ));
+    }
+    mirror.account.ts_floor = emitted_ts;
     // The state is built here, with this venue's simulated `ts_init`, and
     // handed to the infallible send. The upstream `try_emit_account_state` is
     // public and fallible but generates the event itself off the emitter's
     // realtime clock, which would silently replace the simulated stamp - so the
     // witness, not the return value, is what reports sink loss on this path.
-    //
-    // `balances_snapshot_complete` is left unset in `info` on purpose. Nautilus
-    // zeros every cached currency a flagged state omits when the state is no
-    // older than the last one it applied, which would clear a currency a
-    // replaced ledger no longer carries. But setting it is only safe on a
-    // snapshot proven current, and this path cannot prove that: the
-    // connect-time pull is stamped on the venue clock and pushes on the boat
-    // clock, the wire carries no sequence, and two different snapshots can
-    // share a `ts_event`, so a reordered stale one could zero a live balance.
-    // Within one ledger the venue never drops a reported currency (it sends a
-    // zero row), so the flag would add nothing there; `reference/nautilus.md`'s
-    // money section states the residue after a ledger replacement.
+    let event_id = UUID4::new();
     let account_state = NautilusAccountState::new(
         ctx.account_id,
         ctx.account_type,
         balances,
         margins,
         true,
-        UUID4::new(),
-        ts_event,
+        event_id,
+        emitted_ts,
         now_unix_nanos(ctx.sim),
         None,
     )
-    .with_info(risk_info(state.risk.as_ref()));
+    .with_info((!info.is_empty()).then(|| Params::new(info.into_iter().collect())));
     ctx.emit(|e| e.send_account_state(account_state));
     drop(mirror);
+    Some((event_id, admitted))
 }
+
+/// The `info` key carrying a forwarded account snapshot's own `ts_event` when
+/// the adapter floored the event's stamp at an earlier forwarded one. The
+/// stamp is on the venue clock for a pull and on the boat clock for a push.
+pub(crate) const WIRE_TS_EVENT_INFO_KEY: &str = "mogwai_wire_ts_event";
 
 /// One wire balance row as a nautilus `AccountBalance`, or the reason it
 /// cannot be one.
@@ -4249,10 +4605,12 @@ fn balance_row(
 /// `None` for an unpoliced account, which has no thresholds and so no budget.
 /// An empty bag would be indistinguishable from a policed account whose
 /// optionals are all absent.
-fn risk_info(risk: Option<&mogwai_protocol::risk::RiskState>) -> Option<Params> {
+fn risk_info(risk: Option<&mogwai_protocol::risk::RiskState>) -> Vec<(String, serde_json::Value)> {
     use mogwai_protocol::risk::info_keys;
-    let risk = risk?;
     let mut info: Vec<(String, serde_json::Value)> = Vec::new();
+    let Some(risk) = risk else {
+        return info;
+    };
     let mut put = |key: &str, value: Option<rust_decimal::Decimal>| {
         if let Some(value) = value {
             info.push((key.into(), serde_json::Value::String(value.to_string())));
@@ -4293,7 +4651,7 @@ fn risk_info(risk: Option<&mogwai_protocol::risk::RiskState>) -> Option<Params> 
         ));
         info.push((info_keys::BREACHED_TS_EVENT.into(), breach.ts_event.into()));
     }
-    Some(Params::new(info.into_iter().collect()))
+    info
 }
 
 /// Converts a venue-sent `client_order_id` string into a nautilus
@@ -5002,20 +5360,75 @@ mod tests {
     #[test]
     fn a_degraded_account_snapshot_does_not_advance_the_staleness_watermark() {
         let mut state = ExecState::default();
-        assert!(state.admit_account_snapshot(UnixNanos::from(10), true));
-        assert!(
-            state.admit_account_snapshot(UnixNanos::from(20), false),
+        state.account.bound = Some("a".to_owned());
+        let at = |revision| order("a", revision);
+        assert!(state.admit_account_snapshot(Some(&at(10)), true).is_some());
+        assert_eq!(
+            state.admit_account_snapshot(Some(&at(20)), false),
+            Some(Admitted::Degraded),
             "a degraded snapshot is still forwarded - a partial view beats none"
         );
-        assert!(
-            state.admit_account_snapshot(UnixNanos::from(15), true),
-            "and the well-formed snapshot for an earlier instant is still admitted, \
-             because the degraded one at 20 never claimed that ground"
+        assert_eq!(
+            state.admit_account_snapshot(Some(&at(15)), true),
+            Some(Admitted::Whole),
+            "and the well-formed earlier capture is still admitted, because the \
+             degraded one at 20 never claimed that ground"
         );
-        assert!(
-            !state.admit_account_snapshot(UnixNanos::from(14), true),
-            "the whole snapshot at 15 did claim it, so anything older is stale - \
+        assert_eq!(
+            state.admit_account_snapshot(Some(&at(15)), true),
+            None,
+            "the whole capture at 15 did claim it, so it is not admitted twice - \
              without this the test would pass against a watermark that never moves"
+        );
+    }
+
+    fn order(ledger: &str, revision: u64) -> mogwai_protocol::SnapshotOrder {
+        mogwai_protocol::SnapshotOrder {
+            ledger: ledger.to_owned(),
+            revision,
+        }
+    }
+
+    /// The case the stamp order got wrong: a ledger replaced under the account,
+    /// whose captures restart their revisions and may be stamped behind the
+    /// old ledger's on another clock. The bound ledger is what admits them,
+    /// and the first whole one is a replacement; the old ledger's late frames
+    /// are refused whatever their revision.
+    #[test]
+    fn a_replaced_ledger_is_admitted_by_the_dial_and_the_old_one_refused() {
+        let mut state = ExecState::default();
+        state.account.bound = Some("old".to_owned());
+        assert_eq!(
+            state.admit_account_snapshot(Some(&order("old", 40)), true),
+            Some(Admitted::Replacement),
+            "the first whole view of a ledger is a replacement"
+        );
+        assert_eq!(
+            state.admit_account_snapshot(Some(&order("old", 41)), true),
+            Some(Admitted::Whole)
+        );
+        state.account.bound = Some("new".to_owned());
+        assert_eq!(
+            state.admit_account_snapshot(Some(&order("new", 1)), false),
+            Some(Admitted::Degraded),
+            "a degraded capture of the new ledger is an upsert, not the replacement"
+        );
+        assert_eq!(
+            state.admit_account_snapshot(Some(&order("old", 42)), true),
+            None,
+            "a late frame of the old ledger must not roll the account back"
+        );
+        assert_eq!(
+            state.admit_account_snapshot(Some(&order("new", 2)), true),
+            Some(Admitted::Replacement),
+            "the replacement stays owed through the degraded frame, and revision 2 \
+             of the new ledger is not stale against revision 41 of the old"
+        );
+        assert_eq!(state.account.established.as_deref(), Some("new"));
+        assert_eq!(
+            state.admit_account_snapshot(None, true),
+            None,
+            "a frame naming no ledger is a preview and never reaches a bound account"
         );
     }
 

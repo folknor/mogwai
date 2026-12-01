@@ -130,6 +130,9 @@ and simulated span. Each reader judges the span on its own clock; a boat placed
 after the arm opens the window at its own epoch and receives the full span.
 The pulled `/account` snapshot is venue-scoped and labels its axis as
 `"clock":"venue"` beside the nested `account`; pushed account events remain boat-stamped and the two axes
-must be ordered by sequence, not timestamp comparison. A process is
+are ordered by sequence, not timestamp comparison: every capture carries an
+`order` naming its ledger and a revision assigned under that ledger's lock, and
+the `/ws` upgrade response names the ledger a socket boarded in the
+`x-mogwai-ledger` header. A process is
 not restarted in place: launchers create a new run and obtain a new readiness
 record with a fresh (or configured) seed.

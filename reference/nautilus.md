@@ -144,20 +144,33 @@ The split is absolute:
   currency by default. Since 0.69, a state with
   `BALANCES_SNAPSHOT_COMPLETE_INFO_KEY` set to true and a timestamp at least
   as recent as the last applied state also zeros every omitted cached
-  currency. The mogwai adapter leaves the flag unset on venue snapshots,
-  because it cannot prove a snapshot current: the pulled `/account` snapshot
-  and the pushed ones are stamped on different clock axes, the wire carries
-  no sequence to order them, and two different snapshots can share a
-  timestamp, so a flagged stale snapshot could zero a real balance. A
-  snapshot must therefore report a zero row to clear a currency. Within one
-  ledger the venue never drops a currency it has reported, so an emptied
-  one arrives as a zero row. A ledger replaced by `reset_account_on_reconnect`
-  or collected by `account_ttl_ms` starts afresh and can omit a currency the
-  old one reported; that currency keeps its prior cached value in nautilus,
-  which can overstate or understate available funds until a row for it
-  arrives. A row dropped as unrepresentable leaves the previous value
-  standing the same way. Verified at 0.69. A wallet
-  account derives `locked` from its own reservations.
+  currency. The mogwai adapter orders venue snapshots by the capture's
+  `SnapshotOrder` (ledger and revision), never by timestamp, and admits only
+  captures of the ledger the live socket's upgrade named. Within one ledger
+  the venue never drops a currency it has reported, so an emptied one arrives
+  as a zero row and no flag is needed. The first whole snapshot of a ledger
+  the host holds no whole view of - a ledger replaced by
+  `reset_account_on_reconnect` or collected by `account_ttl_ms` - is a
+  replacement: the adapter sets the flag on it and adds an explicit zero row
+  for every currency it forwarded or found in the host's cache at connect.
+  The rows are what make a replacement that reports nothing non-empty, which
+  is the only way a margin account routes it and clears its old margin maps
+  (`MarginAccount::apply` skips a state with no balances and no margins before
+  the flag is consulted). The adapter floors each forwarded `ts_event` at the
+  latest one it has handed over, or found cached, so a replacement stamped on
+  the venue clock behind a boat-stamped push still passes the flag's
+  timestamp gate; when the floor moves a stamp, the capture's own is kept in
+  `info` under `mogwai_wire_ts_event`. Delivery is part of it: `connect` pulls
+  after the socket is bound and waits until nautilus has applied the pull,
+  and an internal redial names the ledger it holds on the upgrade, so the
+  venue sends one capture whenever the ledger boarded differs. Verified at
+  0.69 by the reconciliation test
+  `a_replaced_ledger_clears_what_the_old_one_left_in_the_cache`. What it does
+  not reach: a degraded replacement (a row dropped as unrepresentable) is
+  forwarded as an upsert and the replacement stays owed until a whole one
+  lands, and a host-generated state from `generate_account_state` is outside
+  this bookkeeping. A row dropped as unrepresentable leaves the previous value
+  standing. A wallet account derives `locked` from its own reservations.
 - Nautilus is authority for position quantity, average open price, realized and
   unrealized PnL, and notional, all computed from fills plus the instrument
   definition.

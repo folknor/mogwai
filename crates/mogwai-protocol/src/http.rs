@@ -201,7 +201,8 @@ pub struct AccountSnapshot {
     /// its account's passengers have boarded, so there is no boat axis to put
     /// it on: stamp from one boat and a push from a later-placed boat on
     /// another river is ahead of the pull; stamp from the newest and it is
-    /// behind. A consumer orders pulls against pushes by sequence.
+    /// behind. A consumer orders pulls against pushes by sequence: the
+    /// account's [`crate::SnapshotOrder`].
     pub clock: ClockAxis,
     /// The ledger itself, the same type the pushed `AccountState` frame
     /// carries.
@@ -297,6 +298,29 @@ impl HistoryQuery {
 /// because the venue's slot permit outlives both halves at once, the vector and
 /// the JSON.
 pub const MAX_CONCURRENT_HISTORY_SLOTS: usize = 4;
+
+/// The `/ws` upgrade response header naming the ledger the socket boarded: the
+/// [`crate::SnapshotOrder::ledger`] every account frame of that ledger carries.
+///
+/// The response is the only place the answer is certain. A `GET /account` read
+/// after the upgrade looks the account up by name, so a concurrent replacement
+/// can hand it a ledger this socket was never served on, and a frame's own
+/// namespace names a ledger without saying it succeeded anything. A consumer
+/// admits account frames against this, per dial.
+pub const LEDGER_HEADER: &str = "x-mogwai-ledger";
+
+/// The `/ws` upgrade query parameter by which an execution consumer names the
+/// ledger it already holds a whole account view of, empty when it holds none.
+///
+/// Its presence marks the socket as one that wants account state. When the
+/// ledger the upgrade boards differs from the named one, the venue sends that
+/// socket one ordinary account capture once it is bound, so a consumer that
+/// redialled onto a reset or collected ledger learns the replacement without
+/// placing an order. The capture is an ordinary frame, subject to every havoc
+/// a pushed frame is; a socket that names the ledger it boards gets nothing,
+/// which is what keeps an armed `DropNextAccountUpdate` from being healed by a
+/// reconnect.
+pub const ESTABLISHED_PARAM: &str = "established";
 
 /// How long a history request waits for a slot before the venue refuses it
 /// with a `503` and `Retry-After`.
@@ -516,6 +540,11 @@ pub struct SocketQuery {
     /// a loopback venue and is stated rather than assumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callsign: Option<String>,
+    /// The ledger this consumer already holds a whole account view of, empty
+    /// for none; absent on a socket that wants no account state. See
+    /// [`ESTABLISHED_PARAM`], which is this key's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established: Option<String>,
 }
 
 impl SocketQuery {

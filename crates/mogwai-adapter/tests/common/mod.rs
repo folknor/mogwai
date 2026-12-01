@@ -208,6 +208,10 @@ pub const IDENTITY_CLOCK_JSON: &str = r#"{"sim":{"sim_epoch_ns":0,"wall_anchor_n
 /// `Command`.
 #[derive(Default)]
 pub struct StubState {
+    /// The ledger the next `/ws` upgrade response names; absent names
+    /// [`STUB_LEDGER`]. A test replacing the ledger sets this and serves an
+    /// account body ordered on the same name.
+    pub ledger: Mutex<Option<String>>,
     /// Optional body served by `/instruments`; absent uses BTCUSDT spot.
     pub instruments_body: Mutex<Option<String>>,
     /// Body served by `/instruments` once at least one `/ws` upgrade has
@@ -998,8 +1002,15 @@ pub async fn serve_ws(stream: &mut TcpStream, head: String, state: Arc<StubState
         .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
         .map_or_default(str::trim);
     let accept = derive_accept_key(key.as_bytes());
+    let ledger = state
+        .ledger
+        .lock()
+        .expect("ledger mutex")
+        .clone()
+        .unwrap_or_else(|| STUB_LEDGER.to_owned());
     let upgrade = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{header}: {ledger}\r\n\r\n",
+        header = mogwai_protocol::http::LEDGER_HEADER,
     );
     if stream.write_all(upgrade.as_bytes()).await.is_err() {
         return;
@@ -1174,6 +1185,10 @@ async fn serve_exec_message<S>(
     }
 }
 
+/// The one ledger the stub venue serves, named on every upgrade response and
+/// on every account capture it sends.
+pub const STUB_LEDGER: &str = "stub";
+
 /// Builds the canonical `GET /account` body, including the required account id.
 ///
 /// Venue-shaped rather than a bare `AccountState`: the real pull response is
@@ -1183,9 +1198,13 @@ async fn serve_exec_message<S>(
 /// account would be testing a venue that does not exist. The body is checked
 /// against the shared type here too, so a stub drifting from it fails where it
 /// is built rather than as a confusing connect failure.
+///
+/// The capture is ordered on the stub's one ledger, [`STUB_LEDGER`], which the
+/// stub's upgrade response names; its revision is its `ts_event`, so a stub
+/// frame stamped later is also a later capture.
 pub fn account_json(account_id: &str, positions: &str, ts_event: u64) -> String {
     let body = format!(
-        r#"{{"clock":"venue","account":{{"account_id":"{account_id}","balances":[{{"currency":"USDT","total":"10000","free":"10000","locked":"0"}}],"positions":{positions},"risk":{{"equity":"10000","peak_equity":"10000","day_open_equity":"10000"}},"ts_event":{ts_event}}},"sweep_passes":[]}}"#
+        r#"{{"clock":"venue","account":{{"account_id":"{account_id}","balances":[{{"currency":"USDT","total":"10000","free":"10000","locked":"0"}}],"positions":{positions},"risk":{{"equity":"10000","peak_equity":"10000","day_open_equity":"10000"}},"order":{{"ledger":"{STUB_LEDGER}","revision":{ts_event}}},"ts_event":{ts_event}}},"sweep_passes":[]}}"#
     );
     if let Err(err) = serde_json::from_str::<mogwai_protocol::http::AccountSnapshot>(&body) {
         panic!("the stub account body is not an AccountSnapshot: {err}: {body}");

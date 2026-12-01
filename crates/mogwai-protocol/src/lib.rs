@@ -68,11 +68,11 @@ pub use messages::{
     MAX_ACCOUNT_ID_LEN, MAX_CALLSIGN_LEN, MAX_CURRENCY_LEN, MAX_ECHOED_ID_LEN, MAX_GROUP_ORDERS,
     MAX_INBOUND_MESSAGE_BYTES, MAX_LINKED_ORDERS, MAX_REASON_LEN, MAX_SYMBOL_LEN, OrderFilled,
     OrderLink, OrderStatusInfo, OrderStatusSnapshot, OrderType, POST_ONLY_REFUSAL, Position,
-    PostedMargin, QueryKind, QuoteTick, ScanKind, Side, SubmitOrder, SubmitPhase, TimeInForce,
-    TradeTick, VenueMessage, WireOrderStatus, touches_toward, touches_trigger, trades_through,
-    truncate_echoed_id, truncate_reason, validate_callsign, validate_client_order_id,
-    validate_currency_code, validate_modify_order, validate_request_id, validate_submit_group,
-    validate_submit_order, validate_wire_symbol,
+    PostedMargin, QueryKind, QuoteTick, ScanKind, Side, SnapshotOrder, SubmitOrder, SubmitPhase,
+    TimeInForce, TradeTick, VenueMessage, WireOrderStatus, touches_toward, touches_trigger,
+    trades_through, truncate_echoed_id, truncate_reason, validate_callsign,
+    validate_client_order_id, validate_currency_code, validate_modify_order, validate_request_id,
+    validate_submit_group, validate_submit_order, validate_wire_symbol,
 };
 pub use ready::ReadyRecord;
 pub use seeds::RunSeeds;

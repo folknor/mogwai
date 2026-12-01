@@ -1400,6 +1400,67 @@ async fn a_second_socket_claiming_an_account_evicts_the_first_and_resumes_its_le
     );
 }
 
+/// The account snapshot order and the ledger handoff, from outside.
+///
+/// The upgrade response names the ledger the socket boarded; a socket that
+/// says it holds a whole view of no ledger is sent a capture of that one
+/// without placing an order; and every capture, pull or push, carries the
+/// ledger and a revision that a later capture exceeds. Before this a consumer
+/// that redialled onto a reset ledger kept the old ledger's balances until its
+/// next order, and ordered snapshots by stamps on two different clocks.
+#[tokio::test]
+#[ignore = "binds a loopback listener"]
+async fn a_socket_is_told_its_ledger_and_offered_a_capture_of_it() {
+    let venue = spawn(&["--config", &fast_config()]);
+    let (mut socket, response) = tokio_tungstenite::connect_async(format!(
+        "{}?account=WYRD-310&{}=",
+        venue.ws_url(),
+        mogwai_protocol::http::ESTABLISHED_PARAM
+    ))
+    .await
+    .expect("open a socket holding no ledger");
+    let ledger = response
+        .headers()
+        .get(mogwai_protocol::http::LEDGER_HEADER)
+        .expect("the upgrade names the ledger it boarded")
+        .to_str()
+        .expect("a ledger name is ASCII")
+        .to_owned();
+
+    let deadline = common::deadline(common::TEST_WALL_BUDGET);
+    let offered = loop {
+        let message = tokio::time::timeout_at(deadline, socket.next())
+            .await
+            .expect("no account capture was offered within the wall budget")
+            .expect("the socket ended before offering a capture")
+            .expect("the socket failed in transport");
+        if let Message::Text(text) = message
+            && let Ok(VenueMessage::AccountState(state)) =
+                serde_json::from_str::<VenueMessage>(&text)
+        {
+            break state;
+        }
+    };
+    let offered = offered.order.expect("a bound ledger's capture is ordered");
+    assert_eq!(
+        offered.ledger, ledger,
+        "the capture is of the ledger the upgrade named"
+    );
+
+    let (status, body) = http_get(&venue.http_base(), "/account?account=WYRD-310");
+    assert_eq!(status, 200, "{body}");
+    let pulled = snapshot(&body)
+        .account
+        .order
+        .expect("an opened ledger's pull is ordered");
+    assert_eq!(pulled.ledger, ledger, "the pull reads the same ledger");
+    assert!(
+        pulled.revision > offered.revision,
+        "a later capture has a later revision, whatever clock either is stamped on: \
+         {pulled:?} after {offered:?}"
+    );
+}
+
 /// A consumer asks for a policy by name rather than restating it, and a name
 /// nobody has is an error rather than a silent fall to unpoliced.
 ///

@@ -720,6 +720,7 @@ impl DataClient for MogwaiDataClient {
                     // sender for - the execution leg is the only one that keeps
                     // one, so it is the only one that can observe the loss.
                     sink_dead: None,
+                    ledger: None,
                 },
                 Some(cmd_rx),
                 // The client's command type is itself the wire command here: this leg

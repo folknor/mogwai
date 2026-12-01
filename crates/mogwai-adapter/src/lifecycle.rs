@@ -284,6 +284,28 @@ pub(crate) struct WsConnectionConfig {
     /// passes none, because its sink is the runner's data channel and it does
     /// not hold a witness for it.
     pub(crate) sink_dead: Option<Arc<AtomicBool>>,
+    /// The account-ledger handshake, for a socket that carries account state.
+    /// `None` for the data socket, which carries none.
+    pub(crate) ledger: Option<DialLedger>,
+}
+
+/// How a dial tells the venue which ledger its consumer already holds, and
+/// hears back which one it boarded.
+///
+/// Per dial, which is why it lives here rather than in a client's connect
+/// path: a redial never re-runs `connect`, and it is exactly the redial that
+/// can board a reset or TTL-collected ledger. See
+/// `mogwai_protocol::http::ESTABLISHED_PARAM` and `LEDGER_HEADER`.
+pub(crate) struct DialLedger {
+    /// The ledger the consumer holds a whole view of, empty for none; asked
+    /// afresh before every dial.
+    pub(crate) established: Box<dyn Fn() -> String + Send + Sync>,
+    /// Told the ledger the upgrade response named, before any frame of that
+    /// dial is read. A dial whose response names none is failed before this.
+    pub(crate) boarded: Box<dyn Fn(String) + Send + Sync>,
+    /// Told that the dial last reported to `boarded` is gone, the moment it
+    /// leaves its live loop, so a connect still confirming against it knows.
+    pub(crate) closed: Box<dyn Fn() + Send + Sync>,
 }
 
 /// What an identity probe established.
@@ -501,6 +523,7 @@ async fn run_ws_connection_inner<
         identity,
         dial_timeout,
         sink_dead,
+        ledger,
     } = config;
     // Read after every handler call and once more before each redial. The
     // handler is what observes the loss - it runs the translator that emits to
@@ -548,8 +571,31 @@ async fn run_ws_connection_inner<
             return;
         }
 
-        let ws = match tokio::time::timeout(dial_timeout, connect_async(&ws_url)).await {
-            Ok(Ok((ws, _))) => ws,
+        // Every client URL names an account, so it always has a query to
+        // append to.
+        let dial_url = match &ledger {
+            Some(ledger) => format!(
+                "{ws_url}&{key}={value}",
+                key = mogwai_protocol::http::ESTABLISHED_PARAM,
+                value = (ledger.established)()
+            ),
+            None => ws_url.clone(),
+        };
+        let (ws, boarded) = match tokio::time::timeout(dial_timeout, connect_async(&dial_url)).await
+        {
+            Ok(Ok((ws, response))) => (
+                ws,
+                response
+                    .headers()
+                    .get(mogwai_protocol::http::LEDGER_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name.len() <= mogwai_protocol::sizing::MAX_LEDGER_NAME_LEN
+                            && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+                    .map(str::to_owned),
+            ),
             outcome => {
                 // A cadence conflict is a failed dial like any other and stays
                 // on the retry ladder. It gets its own line because the cause
@@ -622,6 +668,31 @@ async fn run_ws_connection_inner<
             connected.store(false, Ordering::Relaxed);
             return;
         }
+        // Before the reader for this dial exists, so no frame it carries can
+        // be admitted against the previous dial's ledger.
+        //
+        // A socket that carries account state and was not told its ledger is
+        // not usable: every account frame it carries would be refused while
+        // its orders still trade, which is a client that silently stops
+        // learning its balances. It is a venue this client was not built
+        // against, so it is a failed dial, retried on the ordinary ladder.
+        if let Some(ledger) = &ledger {
+            let Some(boarded) = boarded else {
+                tracing::error!(
+                    socket = label,
+                    url = %ws_url,
+                    header = mogwai_protocol::http::LEDGER_HEADER,
+                    "the venue's upgrade named no ledger; this socket cannot order account \
+                     snapshots, so it is treated as a failed dial"
+                );
+                connected.store(false, Ordering::Relaxed);
+                if backoff_or_exhausted(&policy, &mut attempt, &mut rng, label).await {
+                    return;
+                }
+                continue;
+            };
+            (ledger.boarded)(boarded);
+        }
 
         // `attempt` counts dials since the last proven connection, so a nonzero
         // value here marks this line as a re-attach after an outage rather than
@@ -693,6 +764,12 @@ async fn run_ws_connection_inner<
         // not re-pull `GET /account` here, so an `AccountState` the venue
         // dropped during a blackout that spanned this reconnect stays missing
         // from the pushed account row until the next fill-driven snapshot.
+        //
+        // A redial that boards a different ledger - reset on reconnect, or
+        // collected by the account TTL while this socket was gone - is not
+        // that case: the dial named the ledger its consumer holds on the
+        // upgrade, and the venue sends one capture of the ledger it boarded
+        // whenever the two differ. See `DialLedger`.
         //
         // That is deliberate, not an oversight. A real venue leaves you holding
         // a stale account view after an outage, and mogwai ships a divergence,
@@ -844,6 +921,11 @@ async fn run_ws_connection_inner<
                     break;
                 }
             }
+        }
+        // The dial is dead from here, before the first cleanup await, so a
+        // connect confirming its account against it cannot see it open.
+        if let Some(ledger) = &ledger {
+            (ledger.closed)();
         }
 
         // Abort then join: aborting only requests cancellation, so awaiting the
@@ -1630,6 +1712,7 @@ mod tests {
                 identity: None,
                 dial_timeout: Duration::from_secs(mogwai_protocol::DEFAULT_DIAL_TIMEOUT_SECS),
                 sink_dead: None,
+                ledger: None,
             },
             Some(cmd_rx),
             |cmd: &Command| cmd.clone(),
@@ -1980,6 +2063,7 @@ mod tests {
                     identity: None,
                     dial_timeout: Duration::from_secs(mogwai_protocol::DEFAULT_DIAL_TIMEOUT_SECS),
                     sink_dead: None,
+                    ledger: None,
                 },
                 Some(cmd_rx),
                 |cmd: &Command| cmd.clone(),

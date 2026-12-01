@@ -737,12 +737,20 @@ impl Engine {
         // field on the way out. An engine that filled this in would be an
         // engine that had opinions about drawdown, which is the boundary this
         // crate exists to keep.
+        let order = self.id_namespace.clone().map(|ledger| {
+            self.snapshot_revision += 1;
+            mogwai_protocol::SnapshotOrder {
+                ledger,
+                revision: self.snapshot_revision,
+            }
+        });
         AccountState {
             account_id: self.account_id.clone(),
             balances,
             positions: self.positions(),
             margins: self.margin_requirement(),
             risk: None,
+            order,
             ts_event: ts,
         }
     }
