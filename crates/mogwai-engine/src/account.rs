@@ -666,8 +666,11 @@ impl Engine {
             .balances
             .keys()
             .chain(held_balances.keys())
+            .chain(self.reported_currencies.iter())
             .cloned()
             .collect();
+        // Never drop a currency once reported; see `reported_currencies`.
+        self.reported_currencies.extend(currencies.iter().cloned());
 
         let balances = currencies
             .into_iter()

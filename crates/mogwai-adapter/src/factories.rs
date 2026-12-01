@@ -158,4 +158,21 @@ impl ExecutionClientFactory for MogwaiExecutionClientFactory {
     fn config_type(&self) -> &'static str {
         "MogwaiExecClientConfig"
     }
+
+    /// False, deliberately, and spelled out rather than inherited so the
+    /// choice is visible. True would make the node builder refuse a host
+    /// configured with `submission_recovery_policy = ResolveLocally`. Nautilus
+    /// offers the requirement to a venue whose safe support of local
+    /// resolution would cost shared execution logic; this venue exists to
+    /// exercise the host's live path, and what a host's chosen recovery policy
+    /// does when an acknowledgement is delayed or lost - including a local
+    /// `INFLIGHT_TIMEOUT` rejection followed by a late venue fill that the
+    /// order state machine then refuses - is a divergence the host should be
+    /// able to meet here rather than be barred from. The policy is the
+    /// host's; the client likewise leaves `retain_unresolved_submissions` at
+    /// its false default, which would otherwise override `ResolveLocally` for
+    /// this client's submissions.
+    fn requires_order_retention_on_command_timeout(&self) -> bool {
+        false
+    }
 }

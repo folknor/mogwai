@@ -4157,6 +4157,18 @@ fn handle_account_state(state: &mogwai_protocol::AccountState, ctx: &ExecContext
     // public and fallible but generates the event itself off the emitter's
     // realtime clock, which would silently replace the simulated stamp - so the
     // witness, not the return value, is what reports sink loss on this path.
+    //
+    // `balances_snapshot_complete` is left unset in `info` on purpose. Nautilus
+    // zeros every cached currency a flagged state omits when the state is no
+    // older than the last one it applied, which would clear a currency a
+    // replaced ledger no longer carries. But setting it is only safe on a
+    // snapshot proven current, and this path cannot prove that: the
+    // connect-time pull is stamped on the venue clock and pushes on the boat
+    // clock, the wire carries no sequence, and two different snapshots can
+    // share a `ts_event`, so a reordered stale one could zero a live balance.
+    // Within one ledger the venue never drops a reported currency (it sends a
+    // zero row), so the flag would add nothing there; `reference/nautilus.md`'s
+    // money section states the residue after a ledger replacement.
     let account_state = NautilusAccountState::new(
         ctx.account_id,
         ctx.account_type,

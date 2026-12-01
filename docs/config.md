@@ -261,7 +261,9 @@ cannot select the permissive mode because that route requires at least one
 funded currency.
 
 The permissive mode is the venue's; a nautilus host does not share it. The
-venue reports no balance row until a fill creates one, and nautilus's risk
+venue reports no balance row until a fill or a resting order's hold creates
+one, and keeps reporting it, at zero once nothing is left, for the life of
+the ledger. Nautilus's risk
 engine reads a missing row on a cash account as zero free balance, so every
 opening buy is denied on the host's side before it reaches the venue, unless
 the host's account allows borrowing. A balance the venue drives negative is

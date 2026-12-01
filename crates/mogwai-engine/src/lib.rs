@@ -18,7 +18,7 @@
 //! and [`divergence`] owns the armed-divergence queue. This module keeps the
 //! `Engine` type itself, its constructors, and the top-level `process` dispatch.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use mogwai_protocol::{
     AccountId, AccountState, ClientOrderId, Command, FillSnapshot, Hit, InstrumentDef, OrderFilled,
@@ -639,6 +639,31 @@ pub struct Engine {
     /// fills create balance entries as they book, so a dynamic check would
     /// silently flip an unfunded account into enforcing after its first fill.
     enforce_funds: bool,
+    /// Every currency a snapshot of this ledger has carried, so every later
+    /// snapshot carries it too, as a zero row once nothing is left in it.
+    ///
+    /// A snapshot's rows are the balance keys plus the currencies something
+    /// holds, and a currency can be held without ever having a balance key -
+    /// an unfunded account's first resting buy holds quote it has no row for.
+    /// When that last hold released, the currency used to vanish from the next
+    /// snapshot, and nautilus, which upserts balance rows per currency, kept
+    /// the released hold as a stale `locked` amount with nothing to clear it.
+    /// A dropped currency is not a zeroed one to a consumer, so the venue
+    /// never drops one it has reported.
+    ///
+    /// Kept apart from `account.balances` on purpose: key presence there is
+    /// what `is_funded_in` reads at websocket admission, so a zero entry
+    /// inserted for reporting would make an account read as funded in a
+    /// currency it never held.
+    ///
+    /// This covers one ledger only. A ledger replaced by
+    /// `reset_account_on_reconnect` or collected by `account_ttl_ms` starts
+    /// with an empty set, so its first snapshot can still omit a currency the
+    /// old ledger reported. Clearing that in nautilus needs the adapter to set
+    /// `balances_snapshot_complete` on a snapshot it can prove current, and it
+    /// cannot: the pulled and pushed snapshots are stamped on different clock
+    /// axes and the wire carries no sequence to order them by.
+    reported_currencies: BTreeSet<String>,
     /// `InstrumentDef` (from `mogwai-protocol`) is used directly as the engine's
     /// instrument representation - it carries exactly the base/quote and
     /// precision/increment fields the fill and hold path needs, so the
@@ -2123,7 +2148,16 @@ impl Engine {
     #[must_use]
     pub fn book_shape(&self) -> mogwai_protocol::sizing::BookShape {
         mogwai_protocol::sizing::BookShape {
-            balances: self.account.balances.len(),
+            // The rows a snapshot carries: balance keys, the currencies resting
+            // orders hold, and every currency an earlier snapshot reported.
+            balances: self
+                .account
+                .balances
+                .keys()
+                .chain(self.order_holds.keys())
+                .chain(self.reported_currencies.iter())
+                .collect::<HashSet<_>>()
+                .len(),
             positions: self.account.positions.len(),
             margins: self
                 .account
@@ -2197,6 +2231,7 @@ impl Engine {
             order_holds: HashMap::new(),
             order_holds_clipped: HashSet::new(),
             enforce_funds,
+            reported_currencies: BTreeSet::new(),
             account: Account {
                 balances: config.balances,
                 positions: HashMap::new(),
@@ -6217,6 +6252,37 @@ mod tests {
         assert!(e.open_orders().is_empty());
         assert!(e.account_snapshot(2).balances.is_empty());
         assert!(e.positions().is_empty());
+    }
+
+    #[test]
+    fn a_released_hold_leaves_a_zero_row_rather_than_vanishing() {
+        let mut e = Engine::new();
+        let out = e.process_stamped(Command::SubmitOrder(limit_order("H1", 10)), 1);
+        assert!(
+            matches!(out[0], VenueMessage::OrderAccepted { .. }),
+            "{out:?}"
+        );
+        let held = e.account_snapshot(2).balances;
+        assert!(!held.is_empty(), "the resting buy holds quote: {held:?}");
+        assert!(held.iter().any(|row| row.locked > Decimal::ZERO));
+
+        let out = e.process_stamped(
+            Command::CancelOrder {
+                client_order_id: "H1".into(),
+            },
+            3,
+        );
+        assert!(matches!(out[0], VenueMessage::OrderCanceled { .. }));
+        let released = e.account_snapshot(4).balances;
+        let currencies = |rows: &[mogwai_protocol::Balance]| {
+            rows.iter()
+                .map(|row| row.currency.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(currencies(&released), currencies(&held));
+        assert!(released.iter().all(|row| row.total == Decimal::ZERO
+            && row.locked == Decimal::ZERO
+            && row.free == Decimal::ZERO));
     }
 
     #[test]

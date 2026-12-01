@@ -144,9 +144,19 @@ The split is absolute:
   currency by default. Since 0.69, a state with
   `BALANCES_SNAPSHOT_COMPLETE_INFO_KEY` set to true and a timestamp at least
   as recent as the last applied state also zeros every omitted cached
-  currency. The mogwai adapter leaves the flag unset on venue snapshots. A
-  snapshot must report a zero row to clear a currency, and a row dropped as
-  unrepresentable leaves the previous value standing in nautilus. A wallet
+  currency. The mogwai adapter leaves the flag unset on venue snapshots,
+  because it cannot prove a snapshot current: the pulled `/account` snapshot
+  and the pushed ones are stamped on different clock axes, the wire carries
+  no sequence to order them, and two different snapshots can share a
+  timestamp, so a flagged stale snapshot could zero a real balance. A
+  snapshot must therefore report a zero row to clear a currency. Within one
+  ledger the venue never drops a currency it has reported, so an emptied
+  one arrives as a zero row. A ledger replaced by `reset_account_on_reconnect`
+  or collected by `account_ttl_ms` starts afresh and can omit a currency the
+  old one reported; that currency keeps its prior cached value in nautilus,
+  which can overstate or understate available funds until a row for it
+  arrives. A row dropped as unrepresentable leaves the previous value
+  standing the same way. Verified at 0.69. A wallet
   account derives `locked` from its own reservations.
 - Nautilus is authority for position quantity, average open price, realized and
   unrealized PnL, and notional, all computed from fills plus the instrument
@@ -276,7 +286,7 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    account reads a missing balance row as zero free: an opening buy whose
    notional currency the venue reports no balance in is denied with
    `NotionalExceedsFreeBalance`, unless the host enabled borrowing. That covers the venue's unfunded mode, which reports no rows
-   until a fill creates one, and any funded account lacking the instrument's
+   until a fill or a resting order's hold creates one, and any funded account lacking the instrument's
    quote currency. Modifies run the same funding check, and a denial there
    is a local `OrderModifyRejected` the venue never sees. Nothing in this
    repository builds a risk engine, so no test here would notice any of it.
@@ -349,7 +359,7 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    rule stands because a truthful label costs nothing and a false one is
    unrecoverable downstream; the adapter sets it false on every venue fill.
 9. **The adapter never voids a fill, and mass status must not imply one.**
-   Verified at 0.68. Nautilus can take back an applied fill with
+   Verified at 0.69. Nautilus can take back an applied fill with
    `OrderFillVoided`, ending a fully filled order in `OrderStatus::Voided`. The
    mogwai venue never takes a fill back - the wire has no void, bust or
    correction, and `WireOrderStatus` maps one to one onto non-void statuses -
@@ -396,7 +406,7 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    by child, each keeping its own command id. `cancel_all_orders` is not
    implemented: nautilus logs it as unimplemented and nothing reaches the
    venue, which has no cancel-all command for the adapter to send.
-11. **A failed mass status fails node startup.** Verified at 0.68 by reading
+11. **A failed mass status fails node startup.** Verified at 0.69 by reading
    `LiveNode`'s startup reconciliation; no test here drives a `LiveNode`. When
    reconciliation is on, an `Err` from `generate_mass_status`, or the node's
    `timeout_reconciliation` running out around it, aborts startup, tears the
@@ -419,7 +429,15 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    longer queried per order; a modify or cancel that times out gets a command
    refusal restoring the order's prior status. Under `ResolveLocally` the
    manager instead attempts a local rejection of the submit and cancels the
-   pending order locally, both with reason `INFLIGHT_TIMEOUT`. The adapter does not choose the policy. When it
+   pending order locally, both with reason `INFLIGHT_TIMEOUT`. The adapter does not choose the policy, and
+   declines both hooks nautilus offers an adapter to: its exec factory
+   answers `requires_order_retention_on_command_timeout` false, so the node
+   builder does not refuse `ResolveLocally`, and its client answers
+   `retain_unresolved_submissions` false, so that policy is not quietly
+   overridden for its submissions. A host testing against this venue meets
+   whichever policy it configured; under `ResolveLocally` a local
+   `INFLIGHT_TIMEOUT` rejection can precede a late venue acceptance or fill,
+   which nautilus's order state machine then refuses. When it
    observes a transport failure - the enqueue failing, or the lifecycle
    reporting a command undelivered - it synthesizes the answer itself: a
    rejection for a submit, a refusal naming the command for a modify or

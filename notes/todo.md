@@ -936,6 +936,43 @@ classes.
   on an unrepresentable amount and have no repair counterpart to the one
   balance rows now have in `balance_row`. Both want a test before any change.
 
+- **Account snapshots have no venue-owned order, so the adapter orders them
+  by timestamps that cannot order them.** `admit_account_snapshot` compares
+  `ts_event` across the connect-time `GET /account` pull, stamped on the venue
+  clock, and pushed frames, stamped on the boat clock; `reference/clock.md`
+  says the two axes must be ordered by sequence, and the wire has none. So a
+  legitimate push can be dropped as stale after a pull, and equal-ts frames
+  are passed on the assumption that they are identical, which the venue does
+  not guarantee. The same gap is why the adapter cannot set nautilus's
+  `balances_snapshot_complete`, so a ledger replaced by
+  `reset_account_on_reconnect` or collected by `account_ttl_ms` leaves any
+  currency the old ledger reported cached at its old value in nautilus, and
+  an all-empty frame leaves the margin account's old margin maps standing.
+  Shape of the fix: a per-account snapshot order (ledger incarnation plus
+  capture revision) assigned where the venue captures the ledger and carried
+  by both the pull and the pushes, the adapter admitting by it, and the flag
+  set only on a frame that is newest by it and converted every balance row.
+  Acceptance: a host keeping its account cache across a ledger replacement
+  receives and applies the replacement ledger's balances without placing
+  another order, and the flagged frame clears nautilus's own
+  `ts_event >= last` gate rather than degrading to an upsert there. The
+  internal redial does no pull and the venue's resume path sends no fresh
+  balance frame, so delivery is part of the work, not just ordering.
+
+- **The adapter synthesizes a terminal rejection for a write it cannot prove
+  undelivered.** A receipt can outlive writer teardown after the bytes reached
+  the venue, and `report_undelivered_command` then rejects an `Initialized` or
+  `Submitted` order whose acceptance has not yet reached the mirror. Nautilus's
+  order state machine has no transition out of `Rejected`, so the venue's late
+  acceptance or fill is refused. Neither nautilus retention hook intercepts a
+  terminal event the adapter emits, so a host that configured
+  `RetainUnresolved` to keep ambiguous submissions open gets it anyway. The
+  doc on `RejectOrigin` already calls the belief a guess. The fix would reserve the rejection for a provably pre-send failure
+  and leave an ambiguous write in flight for the host's recovery policy, which
+  moves the user-facing promise in `docs/adapter-lifecycle.md` that an order
+  never sits in `Submitted` forever because its socket dropped; that promise
+  makes it an owner decision.
+
 - **A free-balance reservation may outlive an order whose ack never reaches
   nautilus. Speculative.** The 0.66 risk engine holds a reservation for every
   approved order until the cache shows it open or closed. The mirror drops an
