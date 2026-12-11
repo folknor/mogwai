@@ -11,8 +11,7 @@ criterion harnesses do not, and are pinned by commit instead.
 Benching has moved to `brokkr bench` script benches (the invocation surface
 below). Every UUID recorded before the move was measured through brokkr's
 retired per-project bench command and its target registry, and is kept as a
-historical record: those rows live in `.brokkr/results.db`, not the bench
-store `brokkr bench` writes, under a different pairing key, so they never pair with a `brokkr bench` run, and a
+historical record: those rows are stored under a different pairing key, so they never pair with a `brokkr bench` run, and a
 before-and-after reading across the move is two readings, not a comparison.
 Where an older section names one of the eight harness targets listed under
 the invocation surface, the same loop is now a subcommand of `mogwai-bench`,
@@ -890,7 +889,7 @@ Step 2, commit `ddd5284`, replaces the Stage A use of the generic
 state. A complete differential fixture pins its reduced JSON against the
 generic accumulator, and the eight-seed layer-1 oracle remains exact. Its
 batch readings above are pre-commit dirty-tree verification runs, so
-brokkr correctly stored no `results.db` row. The values are retained here
+brokkr correctly stored no results row. The values are retained here
 without a fabricated UUID.
 
 Against Step 1, the full-panel wall improves 20.51%, task CPU 20.52%, and
