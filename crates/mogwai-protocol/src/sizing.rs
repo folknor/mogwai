@@ -184,7 +184,7 @@ pub const RISK_STATE_MAX_BYTES: usize = 1024;
 /// lets the term below charge it at one byte per character.
 pub const MAX_LEDGER_NAME_LEN: usize = 13;
 
-/// Upper bound on the `,"order":{"ledger":"…","revision":N}` member of one
+/// Upper bound on the `,"order":{"ledger":"...","revision":N}` member of one
 /// `AccountState`: 34 bytes of keys and punctuation, the ledger name at its
 /// cap, and a twenty-digit `u64`.
 pub const SNAPSHOT_ORDER_MAX_BYTES: usize = 34 + MAX_LEDGER_NAME_LEN + 20;

@@ -691,7 +691,11 @@ name = "no-shouting-toml-comments"
 preset = "no-shouting"
 pattern = '\b[A-Z]{5,}\b'
 paths = ["crates/mogwai-cli/tests/configs/*.toml", "crates/mogwai-venue/presets/*.toml"]
-region = "comment"
+# `region` reads Rust tokens and is refused on any other file type, so the
+# comment scope is drawn by shape instead: a line that does not open with `#`
+# is a value, and values are exempt. A trailing comment after a value on the
+# same line goes unlinted under this shape.
+except = ['^\s*[^#\s]']
 message = "write the emphasis into the sentence; don't shout in all caps (shout-ok to allow)"
 
 [[textlint]]

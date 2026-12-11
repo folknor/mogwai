@@ -197,13 +197,7 @@ pub(crate) async fn ws_upgrade(
 ///
 /// The refusal is an `axum::Response` rather than a small error type because
 /// every one of them is already a status and a sentence written for the
-/// consumer, and there is exactly one per refused upgrade. Boxing it to satisfy
-/// the size lint would buy an allocation on a path that is about to open a
-/// socket or close a connection, and cost the refusals their one readable form.
-#[expect(
-    clippy::result_large_err,
-    reason = "one Response per refused upgrade, off any hot path"
-)]
+/// consumer, and there is exactly one per refused upgrade.
 async fn admit(state: AppState, query: SocketQuery) -> Result<Passenger, Response> {
     let symbol = match resolve_socket_symbol(query.symbol.as_deref(), &state.run.default_symbol) {
         Ok(symbol) => symbol,
