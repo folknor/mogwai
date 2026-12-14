@@ -481,7 +481,8 @@ than taking a `503`. The reason is consumer-side and not a performance one: a
 refusal reached a nautilus host as an empty window, because its historical
 response types then carried no error channel, so a refused history request was
 indistinguishable from a quiet tape. Since nautilus 0.67 the adapter answers a
-refusal as a failed request instead, which a host can see, and the gate still
+refusal as a failed request instead, which a host can see (nautilus@0.70,
+`DataRequestFailed`), and the gate still
 waits, because a visibly failed warmup is still a warmup that did not happen.
 The gate's own overhead figure above is the
 uncontended path and is unaffected; what a contended caller now pays is queueing

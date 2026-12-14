@@ -807,9 +807,11 @@ impl MogwaiExecutionClient {
     /// Forwarding only queues an event, which the runner applies to the cache
     /// asynchronously; the wait proves application by the event's own id, so
     /// a row left by an earlier connect cannot satisfy it. It depends on the
-    /// host applying account events while connect is still pending; since 0.69
-    /// `LiveNode` does so under both `start()` and `run()`, which share one
-    /// exec-connect path. A degraded pull is applied and connect succeeds: one
+    /// host applying account events while connect is still pending
+    /// (nautilus@0.70, `PendingEvents::push_exec_event`): `LiveNode` applies an
+    /// `ExecutionEvent::Account` at once and defers every other execution event,
+    /// under both `start()` and `run()`, which share one exec-connect path
+    /// (`connect_exec_phase`). A degraded pull is applied and connect succeeds: one
     /// currency nautilus cannot represent must not refuse a host forever. The
     /// replacement then stays owed, and the next dial names no established
     /// ledger, so the venue offers a capture again.
@@ -2302,8 +2304,9 @@ impl ExecutionClient for MogwaiExecutionClient {
     }
 
     /// The singular twin, backing the live node's targeted order-status
-    /// lookups (since 0.69 the periodic open-order check queries an order it
-    /// cannot find here once `open_check_missing_retries` is reached). The
+    /// lookups (nautilus@0.70, `LiveExecutionManager::resolve_missing_order`:
+    /// the periodic open-order check queries an order it cannot find here once
+    /// `open_check_missing_retries` is reached). The
     /// trait's log-and-`None` default would hand the host no venue evidence,
     /// leaving the order to its own recovery policy. Same venue-truth source
     /// as the plural generator. `Ok(None)` means the venue holds no row with
@@ -2487,8 +2490,8 @@ impl ExecutionClient for MogwaiExecutionClient {
             )
         });
         // Orders, fills and positions come from one fill-quiet bracket, not
-        // three independent reads: a skew between them has been void evidence
-        // to nautilus since 0.68. See `mass_status_bracket`.
+        // three independent reads: a skew between them is void evidence to
+        // nautilus (nautilus@0.70, see `mass_status_bracket`).
         let (order_reports, fill_history, position_reports) =
             self.mass_status_bracket(start).await?;
         let open_venue_order_ids: std::collections::HashSet<_> = order_reports
@@ -2539,7 +2542,8 @@ impl ExecutionClient for MogwaiExecutionClient {
         // to repair the margin the node's startup `Portfolio::initialize_orders`
         // and `initialize_positions` cleared on a venue-reported margin
         // account. Since 0.68 both skip a cash or margin account whose
-        // `calculate_account_state` is false, which every account the live
+        // `calculate_account_state` is false (nautilus@0.70, the
+        // `Portfolio` initializers' own doc comments), which every account the live
         // path builds from a venue `AccountState` is, so there is nothing to
         // repair. The reconciliation test
         // `startup_initializers_keep_the_venue_reported_margin` pins that
@@ -2585,10 +2589,12 @@ impl MogwaiExecutionClient {
     /// history, for mass status.
     ///
     /// Mass status is reconciled by nautilus as an authoritative snapshot, and
-    /// since 0.68 a snapshot whose order report states less cumulative
-    /// quantity than its companion fills project is read as void evidence:
-    /// the live manager emits an `OrderFillVoided` that reverses the excess
-    /// out of the order and the position. The three venue reads are separate
+    /// a snapshot whose order report states less cumulative quantity than its
+    /// companion fills project is read as void evidence (nautilus@0.70,
+    /// `generate_reconciliation_order_snapshot_events`, which voids through
+    /// `create_reconciliation_fill_voids`): reconciliation emits an
+    /// `OrderFillVoided` that reverses the excess out of the order and the
+    /// position. The three venue reads are separate
     /// requests, so a fill booking between the order read and the fill read
     /// would hand nautilus exactly that shape for a fill that is genuine, and
     /// it would void it at startup. A fill between the fill read and the
@@ -2626,8 +2632,9 @@ impl MogwaiExecutionClient {
                 .map(|fill| fill.trade_id.clone())
                 .collect::<Vec<_>>()
         };
-        // Every read failure propagates, and since nautilus 0.68 an `Err` here
-        // aborts `LiveNode` startup rather than being logged past. No read is
+        // Every read failure propagates, and an `Err` here aborts `LiveNode`
+        // startup rather than being logged past (nautilus@0.70, the startup
+        // reconciliation loop's `Failed to get mass status` arm). No read is
         // retried: a reply lost to an armed `GoDark`, or held past the request
         // timeout by `DelayAcks`, is the query-timeout path that havoc-able
         // delivery exists to exercise, and the host owns what happens next.
@@ -2976,8 +2983,8 @@ fn report_undelivered_command(cmd: &ExecWsCommand, ctx: &ExecContext) {
 ///
 /// The cancel and modify refusals carry the refused command's own id as
 /// `causation_id`, because here - unlike for a venue answer - the adapter holds
-/// the command. Since nautilus 0.68 that id is what lets the refusal retire
-/// exactly that command: the order FSM (`command_refused`) removes only the
+/// the command. That id is what lets the refusal retire exactly that command
+/// (nautilus@0.70): the order FSM (`command_refused`) removes only the
 /// matching pending command, and the live execution manager
 /// (`observe_order_event`) clears only that command's inflight tracking. With
 /// `None` both fall back to clearing every pending command of the kind and the
@@ -4076,10 +4083,11 @@ fn handle_exec_message_from(msg: VenueMessage, ctx: &ExecContext, reject_origin:
             // Venue answers - this update and the venue's modify and cancel
             // refusals - carry no causation id, because the wire names no
             // command: the protocol's Cancel and Modify have no command id for
-            // the venue to echo. Since nautilus 0.68 an uncorrelated update or
+            // the venue to echo. An uncorrelated update or
             // refusal therefore clears every pending command of its kind on the
             // order and the order's whole inflight check in the live execution
-            // manager, so a sibling command still awaiting its answer loses
+            // manager (nautilus@0.70, `command_refused` and
+            // `observe_order_event`), so a sibling command still awaiting its answer loses
             // inflight recovery. Guessing the id adapter-side (a per-order
             // queue of dispatched command ids) was weighed and refused: this
             // venue also sends OrderUpdated with no command behind it (a
@@ -4595,7 +4603,8 @@ fn handle_order_filled(fill: &mogwai_protocol::OrderFilled, ctx: &ExecContext) {
         // nautilus 0.68. Every field the wire fill carries is
         // already mapped into a typed slot above, so nothing the venue sends
         // is discarded; nautilus's own execution, portfolio and position code
-        // never reads the bag; and `FillReport` has no bag at all, so a
+        // never reads the bag; and `FillReport` has no bag at all
+        // (nautilus@0.70, `OrderFilled::info`, `FillReport`), so a
         // reconciled fill would lose anything put here regardless. The one
         // provenance worth carrying, a venue-initiated liquidation or risk
         // flatten, does not reach this handler at all: that fill's delivery
@@ -5739,9 +5748,10 @@ mod tests {
     /// A locally synthesized cancel or modify refusal names the exact command
     /// it refuses, and a venue answer names none.
     ///
-    /// Since 0.68, nautilus retires only the named command on `Some(id)` - in the
-    /// order FSM and in the live manager's inflight tracking - and every
-    /// pending command of the kind on `None`. The transport path holds the
+    /// Nautilus retires only the named command on `Some(id)` - in the order FSM
+    /// and in the live manager's inflight tracking - and every pending command
+    /// of the kind on `None` (nautilus@0.70, `command_refused`,
+    /// `observe_order_event`). The transport path holds the
     /// command, so anything but its own id would either strand a sibling
     /// command's recovery (`None`) or misattribute the refusal (any other id).
     /// The venue arm stays `None` because the wire names no command.
@@ -6223,8 +6233,9 @@ mod tests {
     /// A venue trailing stop's activation level survives into the nautilus
     /// report whether the trail is still dormant or already armed.
     ///
-    /// Since 0.68, nautilus materializes an external order from
-    /// `OrderStatusReport.activation_price` into its `OrderInitialized`, so
+    /// Nautilus materializes an external order from
+    /// `OrderStatusReport.activation_price` into its `OrderInitialized`
+    /// (nautilus@0.70, `materialize_external_order_from_status_with_strategy`), so
     /// a reconstruction after a restart rebuilds the trail with the level it
     /// was submitted with. An armed trail still states its activation: once
     /// the venue has seeded the trigger, the activation is history, but the

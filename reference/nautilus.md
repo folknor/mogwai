@@ -11,11 +11,13 @@ in sync, so what is read here is what compiles.
 
 Provenance, because it bears on how far each claim can be trusted. The spine of
 this document came out of three read-only investigations of nautilus on
-2026-08-14, made against HEAD `409214a` rather than against the pin. The claims
-marked verified below were re-derived against the in-tree copy on 2026-08-29;
-every claim here was re-swept at the 0.63 pin on 2026-09-02, at the 0.64 pin on
-2026-09-15, at the 0.65 pin on 2026-10-05, at the 0.66 pin on 2026-10-16, and
-at the 0.67 pin on 2026-10-29.
+2026-08-14, made against HEAD `409214a` rather than against the pin. Since then
+the whole document has been re-swept at every pin bump. Each separately
+checkable claim carries a `nautilus@` marker naming the release it was last
+verified against and the symbol that settles it, under the convention in
+`reference/nautilus-bump.md`; a version written as plain prose ("since 0.65",
+"through 0.67") records history and is not re-checked. The paragraphs below
+record what each sweep found.
 
 That first sweep was worth its cost, which is the argument for repeating it
 after any pin bump: four claims had moved or were wrong. The equity double count
@@ -101,11 +103,33 @@ amount becomes a nautilus value through `Price::from_decimal_dp`,
 a fill price keeps every digit the fixed-point type holds before nautilus
 averages it. Excess fractional digits round half to even.
 
+The 0.69 sweep restamped the reconciliation rules (9 to 12), the inbound
+channel and the cash-account validator, and added the complete-snapshot flag
+to the money section.
+
+The 0.70 release moved no claim here. `FillReport` gained `is_settlement`,
+which routes a report to a whole-position settlement rather than a fill, but
+only for a `HYPERLIQUID` venue and a sell priced in `[0, 1]`; the adapter
+builds every report through `FillReport::new`, which sets it false (see the
+inbound channel). A new `EXTERNAL` netting position id is now scoped to the
+account as well as the instrument, which changes where an unclaimed external
+fill lands only in name. Actor and strategy callbacks now run after an event
+is published, so a host handler reads a cache that can already hold later
+events. That binds a host's strategies, not the adapter, which is an
+execution and data client rather than an actor. The reconciliation
+refinements leave rules 9 to 12 standing. Two statements had been wrong
+before the release and are corrected: rule 9 missed that a continuous check
+does reverse fills on a report stating `Voided`, which has held since the
+fill-void lifecycle landed in 0.62; and rule 5 named the risk engine's local
+modify denial `OrderModifyRejected`, which it stopped being at 0.68. A fatal
+callback error now also stops strategies without a market exit, and a
+callback failure latched during startup aborts it (rule 11).
+
 ## The venue is the sole authority for money
 
-Verified at 0.67.
-
-One boolean is the whole boundary of trust. `AccountBase` carries
+One boolean is the whole boundary of trust (nautilus@0.70, the
+`!calculate_account_state && !is_wallet` early return in the portfolio's
+order handler). `AccountBase` carries
 `calculate_account_state`, set false whenever an account is materialized from a
 venue-reported `AccountState`, which is the live path always; the backtest sets
 it true. The portfolio's order handler early-returns on
@@ -123,7 +147,8 @@ recomputing margin at the instrument's published rates - zero, since
 and `locked` rewritten, and the adapter repaired it with a fresh snapshot
 from `generate_mass_status`. Since 0.68 both initializers skip a cash or
 margin account with `calculate_account_state` false, and the repair is
-gone. Wallet and betting accounts still recompute at startup: a host
+gone (nautilus@0.70, `Portfolio::initialize_orders`). Wallet and betting
+accounts still recompute at startup: a host
 configuring either gets nautilus's own reservation accounting there, not the
 venue's. Verified against the published crates, for a margin account with an
 open order and an open position, by the reconciliation test
@@ -141,8 +166,8 @@ The split is absolute:
   made against the fills nautilus actually saw. A refused state is logged and
   dropped, and the account keeps its previous balances for as long as the
   venue keeps reporting states it refuses. Balance rows are upserted per
-  currency by default. Since 0.69, a state with
-  `BALANCES_SNAPSHOT_COMPLETE_INFO_KEY` set to true and a timestamp at least
+  currency by default. A state with `BALANCES_SNAPSHOT_COMPLETE_INFO_KEY`
+  set to true (nautilus@0.70, added in 0.69) and a timestamp at least
   as recent as the last applied state also zeros every omitted cached
   currency. The mogwai adapter orders venue snapshots by the capture's
   `SnapshotOrder` (ledger and revision), never by timestamp, and admits only
@@ -163,8 +188,8 @@ The split is absolute:
   `info` under `mogwai_wire_ts_event`. Delivery is part of it: `connect` pulls
   after the socket is bound and waits until nautilus has applied the pull,
   and an internal redial names the ledger it holds on the upgrade, so the
-  venue sends one capture whenever the ledger boarded differs. Verified at
-  0.69 by the reconciliation test
+  venue sends one capture whenever the ledger boarded differs. Pinned against
+  the built crates by the reconciliation test
   `a_replaced_ledger_clears_what_the_old_one_left_in_the_cache`. Ordering and
   establishment are kept apart: every forwarded capture, whole or not, bars
   any older one from following it, while a ledger counts as held only after a
@@ -213,8 +238,8 @@ being wrong about money, anywhere.
 
 Each is a rule the venue enforces on itself or a defect nobody sees.
 
-1. **Report cash-only balances, never mark-to-market equity.** Verified at
-   0.67. `Portfolio::equity` starts from the account's reported balances total
+1. **Report cash-only balances, never mark-to-market equity.** nautilus@0.70,
+   `Portfolio::equity`: it starts from the account's reported balances total
    and adds a valuation of the open positions that nautilus computes itself, so
    a venue reporting an already-marked equity is double counted, and nothing
    detects it. Get this wrong and every forward test's equity curve is off by
@@ -258,7 +283,8 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    overstatement. An equity on a margin account is valued at its cash after
    purchase plus only its unrealized PnL, understating by the whole cost
    basis.
-2. **Build balance triples so the invariant holds by construction.** Verified.
+2. **Build balance triples so the invariant holds by construction.** nautilus@0.70,
+   `AccountBalance::from_total_and_locked`.
    `AccountBalance::new_checked` returns an error unless
    `locked + free == total` at matching currencies, and `AccountBalance::new`
    unwraps it, so a rounding residue in a synthetic balance computation is a
@@ -268,14 +294,15 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    non-negative, and passes `locked` through verbatim when `total` is negative,
    so a borrow deficit or an underwater margin account preserves venue-reported
    reserved margin and lets `free` carry the shortfall.
-3. **Set `is_reported` on every `AccountState`.** Verified: the cash account
+3. **Set `is_reported` on every `AccountState`.** nautilus@0.70, `CashAccount::apply`: the cash account
    applies its balance rows regardless, but clears its local per-instrument
    lock table only under `event.is_reported && !event.balances.is_empty()`, so
    an unreported state leaves a stale lock table. On the live path that table
    is written only by the account manager, which never runs on a
    venue-reported cash account there (startup included, since 0.67), so the harm
    stays latent unless a host turns on `calculate_account_state`.
-4. **Route margin by `instrument_id`.** Verified at 0.67 in behaviour as well
+4. **Route margin by `instrument_id`.** nautilus@0.70, `MarginAccount::apply`,
+   in behaviour as well
    as in the `MarginBalance` constructor signature: the margin account sends a
    `Some` row to its per-instrument map and a `None` row to its cross-margin
    map keyed by currency, and replaces both wholesale on every state that
@@ -307,56 +334,83 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    Audited 2026-08-29: `convert` sets neither field, so both take nautilus's
    zero default and its pre-trade check requires no margin on any mogwai
    instrument. The venue's own enforcement is unaffected and remains the only
-   gate. What to publish instead is open work. Re-checked at 0.67: a zero
+   gate. What to publish instead is open work. At nautilus@0.70
+   (`RiskEngine`'s margin check), a zero
    requirement still passes, but a missing balance row in the margin currency
    reads as zero free rather than skipping the check, which stops being
    harmless the moment a rate is published.
 
    0.65 also made the risk engine refuse what it cannot establish, and that
    reaches mogwai through the cash account rather than through margin. An order
-   is denied outright when no account resolves for it, which the adapter
-   prevents by holding `connect()` until the account is registered. A trailing
-   stop with no trigger price is denied unless the cache holds the data its
-   trigger type reads: a last trade for any type but bid/ask, a quote for
-   bid/ask and for last-or-bid/ask, so a bid/ask trail is denied on a cached
-   trade alone and a last-price trail on a cached quote alone. And a cash
-   account reads a missing balance row as zero free: an opening buy whose
-   notional currency the venue reports no balance in is denied with
-   `NotionalExceedsFreeBalance`, unless the host enabled borrowing. That covers the venue's unfunded mode, which reports no rows
-   until a fill or a resting order's hold creates one, and any funded account lacking the instrument's
-   quote currency. Modifies run the same funding check, and a denial there
-   is a local `OrderModifyRejected` the venue never sees. Nothing in this
-   repository builds a risk engine, so no test here would notice any of it.
+   is denied outright when no account resolves for it (nautilus@0.70,
+   `RiskEngine::check_orders_risk_for_account`), which the adapter prevents by
+   holding `connect()` until the account is registered. A trailing stop with
+   neither a trigger price nor a limit price is denied unless the cache holds
+   the data its trigger type reads: a last trade for any type but bid/ask, a
+   quote for bid/ask and for last-or-bid/ask, so a bid/ask trail is denied on a
+   cached trade alone and a last-price trail on a cached quote alone
+   (nautilus@0.70, `AccountRisk::calculate_trailing_price`, whose `None`
+   becomes `deny_no_market_price` in `AccountRisk::check_order`). A trailing
+   stop-limit that states its limit price is valued at that price and needs no
+   data. And a cash account reads a missing balance row as zero free
+   (nautilus@0.70, `AccountRisk::balance_free`): an opening buy whose notional
+   currency the venue reports no balance in is denied with
+   `NotionalExceedsFreeBalance`, unless the host enabled borrowing. That covers
+   the venue's unfunded mode, which reports no rows until a fill or a resting
+   order's hold creates one, and any funded account lacking the instrument's
+   quote currency. Modifies run the same funding check through
+   `check_modify_orders_risk`, and a denial there is a local
+   `OrderModifyDenied` carrying the modify's command id as its
+   `causation_id`, which the venue never sees (nautilus@0.70,
+   `RiskEngine::create_modify_denied`). Through 0.67 it was an
+   `OrderModifyRejected`; 0.68 changed the event, and this entry named the old
+   one until the 0.70 sweep. Nothing in this repository builds a risk engine,
+   so no test here would notice any of it.
 
    0.66 added a third refusal, again host-side. The risk engine now keeps a
    reservation for every order it approves, holding the funds that order needs
    out of the free balance seen by later submissions until the order is open or
-   closed in the cache (a wallet account also releases on in-flight). An order
+   closed in the cache (a wallet account also releases on in-flight;
+   nautilus@0.70, `Reservation::is_released`). An order
    the venue has not yet acknowledged therefore costs free balance as a
    reservation until the acknowledgement lands, and an account state reporting
    the venue's own hold for it in the meantime is counted on top. Amendments
-   check the account alone and skip the reservations. For mogwai, the delayed
+   check the account alone and skip the reservations (nautilus@0.70,
+   `AccountRisk::balance_free`). For mogwai, the delayed
    acknowledgement, the dropped acknowledgement and the venue blackout all
    hold reservations, so a burst of submissions into a slow venue is denied
    host-side with `CumulativeNotionalExceedsFreeBalance` or
    `NotionalExceedsFreeBalance` where a real venue would have admitted them.
-   Cash accounts reserve for buys and for sells of the base asset; a margin
+   A cash account reserves the debit of a buy that is not position-reducing,
+   and on a sell reserves base-asset quantity only when the instrument has a
+   base currency: an instrument with none, such as an equity or a future,
+   reserves nothing on a sell (nautilus@0.70, `check_balance` routes buys
+   through `check_balance_funding` to `check_cumulative_balance`, sells
+   through `check_balance_inventory` to `check_asset_balance`, which returns
+   early without a base currency, and `reserve_balance` records only a
+   positive amount). A position-reducing buy skips the funding check and
+   reserves nothing. Two further sell reservations exist: a single-currency
+   cash account trading a base-currency instrument reserves a non-reducing
+   sell's positive impact through `check_balance_funding`, and a
+   negative-price sell is a cash disposal funded like a buy. A margin
    account reserves only a positive initial margin, and `convert` publishes no
    margin rate, so on a margin account the reservation is zero today.
 
    0.67 widened two refusals, both host-side. When one member of an order list
    fails its risk checks, every other member is now denied with it, where 0.66
-   denied that member and left its siblings unsent; for mogwai that means a
+   denied that member and left its siblings unsent (nautilus@0.70,
+   `RiskEngine::handle_submit_order_list`); for mogwai that means a
    bracket is refused whole before any leg reaches the venue, which never sees
    the list. And an order the host's emulator holds is risk-checked again at
-   release, so an emulated stop can be denied at the moment it would have been
+   release (nautilus@0.70, `OrderEmulator::send_risk_command` routes the
+   released submit to `risk_engine_queue_execute`), so an emulated stop can be denied at the moment it would have been
    sent, by the same funding and reservation checks as above.
-6. **The margin model default is leveraged**, dividing by leverage. Verified:
+6. **The margin model default is leveraged**, dividing by leverage. nautilus@0.70:
    `MarginModelAny::default` is the leveraged model, and a margin account takes
    it unless a host calls `set_margin_model`. A venue expecting
    fixed-percentage margin needs the standard model, the choice is the host's
    rather than ours, and getting it wrong is silent.
-7. **Commission is venue-absolute.** Verified at 0.67: a position accumulates
+7. **Commission is venue-absolute.** nautilus@0.70, `Position::apply`: a position accumulates
    `fill.commission` into its per-currency commission map directly. Since 0.67
    that sum is kept at `Money`'s native precision rather than rounded to the
    currency's, and a fill whose cumulative commission would leave `Money`'s
@@ -383,9 +437,9 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    justified the rule by saying reconciliation-flagged fills take a different
    path through the commission-void logic. Audited 2026-08-29: no consumer in
    the execution or portfolio crates branched on the flag at all, and the
-   commission-void path keys on voided quantity rather than on it, and still
-   does at 0.67. The use of the flag changed at 0.64, moved again at 0.65 and
-   held at 0.66 and 0.67: `has_active_inferred_fill` in the live crate
+   commission-void path keys on voided quantity rather than on it. The use of
+   the flag changed at 0.64 and again at 0.65. Now (nautilus@0.70,
+   `inferred_reconciliation_trade_ids`), `has_active_inferred_fill` in the live crate
    now delegates to `inferred_reconciliation_trade_ids` in the execution crate,
    which counts a fill as inferred only when the flag is true and its trade id
    equals the deterministic reconciliation id recomputed from the replayed
@@ -396,7 +450,7 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    rule stands because a truthful label costs nothing and a false one is
    unrecoverable downstream; the adapter sets it false on every venue fill.
 9. **The adapter never voids a fill, and mass status must not imply one.**
-   Verified at 0.69. Nautilus can take back an applied fill with
+   nautilus@0.70, `OrderFillVoided`. Nautilus can take back an applied fill with
    `OrderFillVoided`, ending a fully filled order in `OrderStatus::Voided`. The
    mogwai venue never takes a fill back - the wire has no void, bust or
    correction, and `WireOrderStatus` maps one to one onto non-void statuses -
@@ -406,9 +460,14 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    The live manager also derives voids on its own. A snapshot reconciliation,
    which is what startup mass status is, reads an order report stating less
    cumulative quantity than its companion fills project as void evidence and
-   reverses the excess out of the order and the position. Continuous checks
-   (the targeted order query, the periodic open-order check) never reverse a
-   fill. So the mass status the adapter returns must be internally coherent:
+   reverses the excess out of the order and the position (nautilus@0.70,
+   `generate_reconciliation_order_snapshot_events`). Continuous checks (the
+   targeted order query, the periodic open-order check) reverse a fill only
+   when the report itself states `Voided`, and otherwise log the decrease and
+   ignore it (nautilus@0.70, `generate_reconciliation_order_events`); the
+   adapter never reports `Voided`. That exception has existed since 0.62,
+   when the fill-void lifecycle landed; earlier versions of this rule
+   omitted it. So the mass status the adapter returns must be internally coherent:
    it reads fills, open orders, positions and fills again, accepts only when
    the two fill reads match, retries otherwise, and fails loudly when fills
    never stop booking. Pinned by the reconciliation test
@@ -416,12 +475,17 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    `DuplicateNextFill` repeats a trade id and is deduplicated by nautilus at
    order level; it never reaches the void path.
 10. **Command answers name their command only where the adapter holds it.**
-   Verified at 0.69. Nautilus retires a pending modify or cancel by the
-   answer's `causation_id`: the order FSM removes only the named pending
-   command, and the live execution manager clears only that command's inflight
-   tracking. An uncorrelated `OrderUpdated`, `OrderModifyRejected` or
-   `OrderCancelRejected` clears every pending command of its kind on the order
-   and the order's whole inflight check. The adapter stamps
+   Nautilus retires a pending modify or cancel by the answer's
+   `causation_id`: the order FSM removes only the named pending command
+   (nautilus@0.70, `OrderCore::command_refused` and `record_pending_command`),
+   and the live execution manager clears only that command's inflight
+   tracking (nautilus@0.70, `ExecutionManager::clear_command_tracking`). An
+   uncorrelated `OrderUpdated`, `OrderModifyRejected` or `OrderCancelRejected`
+   clears every pending command of its kind on the order and the order's whole
+   inflight check (nautilus@0.70, the uncorrelated arm of
+   `ExecutionManager::observe_order_event`). An uncorrelated
+   `OrderModifyDenied` or `OrderCancelDenied` clears nothing in either place;
+   the risk engine's own denials always carry the command id. The adapter stamps
    the refused command's own id on the modify and cancel refusals it
    synthesizes for a transport failure. Venue answers - `OrderUpdated` and the
    venue's or admission lane's modify and cancel refusals - carry none, because
@@ -434,20 +498,40 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    in a pending status, which is worse than none. Exact attribution is owed and
    needs the venue to echo a command id on the direct answer.
 
-   Verified at 0.69. Duplicate live fills arrive as `OrderFilled` order events.
-   The execution engine drops a repeat when the latest fill on the order
+   Duplicate live fills arrive as `OrderFilled` order events. The execution
+   engine drops a repeat (nautilus@0.70, `OrderAny::is_duplicate_fill`) when the latest fill on the order
    with the same trade id and side has the same quantity and price. The
    node's recent-fill gate keys on account, instrument and trade id and
    intercepts only standalone fill reports, which the live adapter never
-   sends. `batch_cancel_orders` fans out to `cancel_order` child
+   sends (nautilus@0.70, `LiveNode::observe_exec_event_before_dispatch`
+   skips only an `ExecutionReport::Fill` for which
+   `ExecutionManager::is_fill_recently_processed` holds). The adapter's
+   `OrderFilled` events do feed that gate: a direct fill is marked once the
+   engine has applied it to its order (nautilus@0.70,
+   `dispatch_exec_event_and_commit_fill` and
+   `commit_recent_fill_if_applied`), so a later report of the same fill
+   would be skipped.
+   The adapter's `batch_cancel_orders` fans out to `cancel_order` child
    by child, each keeping its own command id. `cancel_all_orders` is not
-   implemented: nautilus logs it as unimplemented and nothing reaches the
+   implemented: the adapter keeps the trait default, which logs it as
+   unimplemented (nautilus@0.70, `ExecutionClient::cancel_all_orders`), and
+   nothing reaches the
    venue, which has no cancel-all command for the adapter to send.
-11. **A failed mass status fails node startup.** Verified at 0.69 by reading
-   `LiveNode`'s startup reconciliation; no test here drives a `LiveNode`. When
-   reconciliation is on, an `Err` from `generate_mass_status`, or the node's
-   `timeout_reconciliation` running out around it, aborts startup, tears the
-   components down and returns the error, and the trader is never started.
+11. **A failed mass status fails node startup.** No test here drives a
+   `LiveNode`; this is read from its source. When reconciliation is on, an
+   `Err` from `generate_mass_status`, or the node's `timeout_reconciliation`
+   running out around it, aborts startup, tears the components down and
+   returns the error, and the trader is never started (nautilus@0.70,
+   `LiveNode::perform_startup_reconciliation` and its caller's
+   `abort_live_startup`). A callback failure latched during startup aborts it
+   the same way: it is checked before each client's mass status request and
+   once reconciliation ends (nautilus@0.70,
+   `LiveNode::check_startup_callbacks`), so a host handler that fails on an
+   event the adapter delivers while connecting stops the node before it
+   trades. After startup, a fatal callback failure stops every strategy
+   at once, cancelling any market exit in progress, so open orders and
+   positions at this venue can be left standing (nautilus@0.70,
+   `Trader::stop_components`).
    Earlier releases logged the failure and ran on. Only `Ok(None)` is still
    logged past, and the adapter never returns it: every read failure
    propagates, with the bracket attempt and stage named in its context. No
@@ -459,8 +543,9 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    unchanged: a failed collection there is a warning and the node keeps
    running.
 12. **What closes an unanswered command is the host's recovery policy.**
-   Verified at 0.69 by reading the live execution manager; no test here drives
-   it. Since 0.69 `submission_recovery_policy` defaults to `RetainUnresolved`:
+   nautilus@0.70, by reading the live execution manager; no test here drives
+   it. `submission_recovery_policy` defaults to `RetainUnresolved`
+   (nautilus@0.70, `SubmissionRecoveryPolicy`'s default, new in 0.69):
    a submit unanswered past `inflight_max_retries` stays `Submitted`, is
    retained with an exhaustion diagnostic rather than rejected, and is no
    longer queried per order; a modify or cancel that times out gets a command
@@ -480,8 +565,8 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
    rejection for a submit, a refusal naming the command for a modify or
    cancel. A frame written to the socket and then lost before the venue
    processed it is not observed, so under the default such a submit stays
-   retained until venue evidence arrives. Since 0.69 the periodic open-order
-   check also asks `generate_order_status_report` for an order it cannot
+   retained until venue evidence arrives. The periodic open-order check also
+   asks (nautilus@0.70, `open_check_missing_retries`) `generate_order_status_report` for an order it cannot
    find, once `open_check_missing_retries` is reached. That generator returns
    `None` only when the venue's reply holds no row with the requested
    identity; a reply naming another order, two matches, a contradicting
@@ -491,14 +576,15 @@ Each is a rule the venue enforces on itself or a defect nobody sees.
 
 ## The live inbound channel is closed
 
-Verified at 0.69. `ExecutionEvent` carries `Order`, three order-event batch
+nautilus@0.70, `ExecutionEvent`: it carries `Order`, three order-event batch
 variants, `Report`, `Account` and `Data(CustomData)`. The custom data branch
 publishes to the bus, for example for venue account operations. The data side
 carries market data and answers to the host's correlated requests. Mogwai
 reports venue-initiated cash movements as `AccountState` balance rows. Nautilus
 applies those rows as described in the money section.
 
-- **Liquidation works, and is the pattern to copy.** Verified: the engine's
+- **Liquidation works, and is the pattern to copy.** nautilus@0.70,
+  `ExecutionEngine::reconcile_fill_report`: the engine's
   venue-initiated fill path names liquidation, auto-deleveraging and settlement
   together, with Hyperliquid liquidations as the worked case. The execution engine
   materializes an external order from a fill report carrying no matching local
@@ -517,7 +603,8 @@ applies those rows as described in the money section.
   `send_order_with_fills`), which the engine reconciles through
   `reconcile_order_with_fills`: the real fills are applied first and only the
   uncovered residual is synthesized. There is no distinct liquidation type,
-  and on this path no provenance survives at all: `FillReport` has no info bag, and the engine
+  and on this path no provenance survives at all: `FillReport` has no info bag
+  (nautilus@0.70), and the engine
   builds the resulting `OrderFilled` with `info` empty. A `liquidation=true`
   key on `OrderFilled.info` appears only in nautilus's own test fixtures, and
   the shipped adapters, Hyperliquid and Binance included, record a liquidation
@@ -526,11 +613,23 @@ applies those rows as described in the money section.
   auto-deleveraging and settlement into this one shape, indistinguishable
   downstream from any other external fill.
 
+  The one exception is `FillReport::is_settlement`, added in 0.70: a report
+  carrying it is not applied as a fill but settles the account's whole
+  position in the instrument (nautilus@0.70,
+  `ExecutionEngine::reconcile_position_settlement`). It is refused unless the
+  venue is `HYPERLIQUID`, the side is a sell and the price lies in `[0, 1]`
+  (nautilus@0.70, `account_settlement_from_fill`), so it is a binary-outcome
+  carrier for one venue, not a dated-futures settlement path mogwai could use.
+  An unclaimed external fill under netting lands on an `EXTERNAL` position
+  whose id names the account as well as the instrument (nautilus@0.70,
+  `external_netting_position_id`); a legacy `{instrument_id}-EXTERNAL`
+  position already cached is still found.
+
   The mogwai adapter does not use this path yet, which is owed. It drops a fill
   for an order its own mirror does not know, with a warning, and emits no fill
   report on the live stream, so a venue liquidation or risk flatten reaches a
   nautilus host only as the `AccountState` change it causes.
-- **Funding is built and unreachable.** Verified at 0.67:
+- **Funding is built and unreachable.** nautilus@0.70, `FundingSettlement`:
   `FundingSettlement` appears only in the model's event definitions and in the
   backtest crate, nowhere in live, execution or common, and `ExecutionEvent`
   has no variant that could carry it. `FundingSettlement` and the funding
@@ -545,8 +644,8 @@ applies those rows as described in the money section.
   inside the next `AccountState`. It cannot use the liquidation trick, because
   funding moves cash without moving quantity and the fill shape cannot express
   that.
-- **Expiry and halts have limited live effects.** Verified at
-  0.69. `InstrumentClose` is carried widely through the data, serialization and
+- **Expiry and halts have limited live effects.** nautilus@0.70,
+  `settlement::settle_instrument_close`. `InstrumentClose` is carried widely through the data, serialization and
   persistence layers, and the only place that acts on it in full - cancelling
   orders, closing positions, setting market status - is the matching engine,
   which only the backtest exchange and the sandbox adapter instantiate. Since
@@ -554,8 +653,8 @@ applies those rows as described in the money section.
   close for a cached `BinaryOption` settles every open position in it at the
   close price and stops later fills from moving those positions. The live node
   subscribes that for every execution client's venue unless the client
-  declares `settles_contract_expirations`. Since 0.69,
-  `reconcile_option_deliveries` also settles open `CryptoOption` positions for
+  declares `settles_contract_expirations`. `reconcile_option_deliveries`
+  (nautilus@0.70, added in 0.69) also settles open `CryptoOption` positions for
   the reporting account from `ExecutionMassStatus::option_deliveries` through
   `settlement::settle_option_delivery`. `option_expiration` restricts this path
   to Deribit, and settlement checks the expiry timestamp and cached exposure
@@ -564,8 +663,8 @@ applies those rows as described in the money section.
   `InstrumentStatus` halts. The matching engine is the only consumer that
   acts on them.
 - **Variation margin settlement is wired for futures-style options in backtest.**
-  Since 0.69, the backtest exchange enables the `MarginAccount` ledger with
-  `initialize_option_variations`. `record_option_variation_fill` records the
+  The backtest exchange enables the `MarginAccount` ledger with
+  `initialize_option_variations` (nautilus@0.70, added in 0.69). `record_option_variation_fill` records the
   fill basis, `settle_option_variation` books cash and moves the clearing
   basis, and `Portfolio` values those options from the ledger. The class gate
   excludes `FuturesContract`, and the live path has no ledger initialization
@@ -609,8 +708,8 @@ identity, not a currency, and the costing path reads the base only for an
 inverse - while a non-crypto inverse states its settlement currency as the
 base, which the checked constructor requires.
 
-Mandatory fields beyond the common spine, re-derived at the 0.67 pin rather than
-carried: a spot pair owes base and quote currency; an equity owes its currency;
+Mandatory fields beyond the common spine, re-derived rather than carried
+(nautilus@0.70, each type's `bon` builder): a spot pair owes base and quote currency; an equity owes its currency;
 a `CryptoPerpetual` owes base, quote and settlement currency and the inverse
 flag; a `PerpetualContract` owes underlying, asset class, quote and settlement
 currency and the inverse flag, with base optional except on an inverse; a dated
@@ -634,17 +733,17 @@ what produced the original error.
 
 Four traps, each of which must be guarded rather than exposed as a knob:
 
-- **Quanto valuation is inferred, never declared.** Verified: `is_quanto` is a
+- **Quanto valuation is inferred, never declared.** nautilus@0.70: `is_quanto` is a
   trait default reading true when the instrument has a base currency, its
   settlement currency differs from that base, and settlement is not equivalent
   to quote under nautilus's own currency-equivalence rule. `cost_currency`
   switches on it, so setting settlement currency casually flips a linear perp
   into quanto valuation, silently, and the valuation currency changes with it.
 - **Price precision must equal the price increment's precision**, checked at
-  construction. Verified on both `Equity` and `FuturesContract`: the two cannot
+  construction. nautilus@0.70, on both `Equity` and `FuturesContract`: the two cannot
   be declared independently, and the venue's tick grid must agree exactly or
   construction errors.
-- **`Equity` has no size precision, size increment or multiplier.** Verified:
+- **`Equity` has no size precision, size increment or multiplier.** nautilus@0.70, `Instrument` for `Equity`:
   the trait hardcodes size precision zero, size increment one and multiplier
   one, so fractional-share equities are not expressible. The
   hardcoded multiplier is the same mechanism that makes the `forex` refusal
@@ -653,7 +752,7 @@ Four traps, each of which must be guarded rather than exposed as a knob:
   same shape on its size fields: its constructor sets size precision zero and
   size increment one with no parameter for either, and defaults
   `min_quantity` to one, which is why `convert` refuses a fractional contract.
-- **Activation and expiration are mandatory on dated types.** Verified: both are
+- **Activation and expiration are mandatory on dated types.** nautilus@0.70, `FuturesContract::build_checked`: both are
   bare `UnixNanos` on `FuturesContract` and on every constructor - the private
   `new_checked`, the public positional `build_checked`, and the fluent
   `builder()` that `bon` generates over it - optional only in the accessor's
@@ -668,10 +767,11 @@ covers dated futures, and rule 8's audit sentence gained a consumer of the flag.
 The 0.65 sweep moved no claim in this section; what it corrected here had been
 wrong since before 0.64. The 0.66 sweep moved none either: every instrument
 type gained only a check that a named tick scheme is registered, and `convert`
-names none. Nor did the 0.67 sweep: no instrument type's
+names none. Nor did the 0.67 sweep, or any since: no instrument type's
 fields or checks changed.
 
-Verified at 0.69. `SimulatedExchange::add_instrument` delegates account and
+nautilus@0.70, `OrderMatchingEngine::validate_account_instrument`:
+`SimulatedExchange::add_instrument` delegates account and
 instrument validation to `OrderMatchingEngine::validate_account_instrument`
 in the execution crate. The validator refuses `CryptoPerpetual`,
 `CryptoFuture`, `FuturesContract` and `PerpetualContract` on a cash account.

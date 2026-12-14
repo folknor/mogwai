@@ -523,8 +523,8 @@ classes.
   loudly, on the grounds that a wrong number is invisible where an absence is
   not. Whichever way it lands, it is a wire change owing broadarrow a message,
   because their percent and cash sizers read the account. One constraint on
-  the first branch, re-read at 0.66: nautilus's margin check reads a missing
-  balance row in the margin currency as zero free rather than skipping, so a
+  the first branch, nautilus@0.70 (`RiskEngine::balance_free`): nautilus's
+  margin check reads a missing balance row in the margin currency as zero free rather than skipping, so a
   published rate denies every position-increasing order on an account the venue
   has not yet reported a row for - the unfunded mode, until its first fill. A
   position-reducing order skips the margin check.
@@ -543,14 +543,18 @@ classes.
   never sees the reset - variation margin has no carrier - so it keeps
   computing unrealized PnL from the original fill price, and
   `Portfolio::equity` counts every settlement since the last fill twice until
-  the position closes. Live on MNQ and MES, and unchanged at 0.66: margin
-  equity is still the balances total plus unrealized PnL from the position's own
-  cost basis, and the option-premium valuation 0.66 added applies to premium
-  instruments, never to a mogwai future. The fork: keep settlement as real
+  the position closes. Live on MNQ and MES: margin equity is the balances
+  total plus unrealized PnL from the position's own cost basis
+  (nautilus@0.70, `Portfolio::equity` through `accumulate_margin_equity`),
+  and its premium-mark and option-variation branches apply to premium and
+  option instruments, never to a mogwai future. The fork: keep settlement as real
   venues do it and document the host-side correction, stop folding variation
   into the reported balance and report it as unrealized instead, or find a
   carrier that moves nautilus's cost basis, which the inbound channel does not
-  have.
+  have. The settlement `FillReport` 0.70 added (`is_settlement`, applied by
+  `settle_position_report`) is not that carrier: it closes binary-option
+  positions at a contract-expiration price and does nothing to a live future's
+  cost basis (nautilus@0.70, `engine/settlement.rs`).
 
 - **Venue-initiated fills never reach nautilus.** The adapter drops a fill for
   an order its mirror does not know, with a warning, so a venue liquidation or
@@ -564,9 +568,19 @@ classes.
   is materialized as an external order only when it carries a venue position
   id, and is otherwise dropped with a warning naming the venue order, so it is
   an order report with filled status in mass status that carries such a fill
-  across a restart as itself. Under netting, an unclaimed external fill lands
-  on an `EXTERNAL` position rather than the strategy's own, so the routing
-  needs a reading of `determine_netting_position_id` before it is built.
+  across a restart as itself. Routing under netting, read at nautilus@0.70
+  (`ExecutionEngine::determine_netting_position_id`,
+  `Cache::external_netting_position_id`): the materialized order belongs to the
+  strategy that claimed the instrument (`Cache::external_order_claim`) or else
+  to `EXTERNAL`, and an `EXTERNAL` fill lands on an account-scoped position,
+  `<account_id>:<instrument_id>-EXTERNAL`, reusing a legacy
+  `{instrument_id}-EXTERNAL` one where it matches and refusing to route (a
+  warning, no position) when the destination is ambiguous. A strategy's own
+  reduce-only order whose netting position is not open reduces a single
+  opposite-side open `EXTERNAL` position instead. So a liquidation of a
+  strategy's position reaches that strategy only through a claim; unclaimed,
+  it is an `EXTERNAL` reduce-only order that finds no `EXTERNAL` position to
+  reduce, which the engine refuses (`reject_reduce_only_position_open`).
 
   The delivery shape is part of the same work. Nautilus lets a client send an
   order status report and its real fills as one unit
@@ -745,9 +759,9 @@ classes.
   Binance spot serves it on market orders only and IB on buys only; the venue
   answers to the surface an exchange lists, not to either.
 
-- **Command correlation on the wire.** Nautilus 0.68 retires a pending modify
-  or cancel by the answer's `causation_id` (order FSM `command_refused`, live
-  manager `observe_order_event`); an answer without one clears every pending
+- **Command correlation on the wire.** Nautilus retires a pending modify
+  or cancel by the answer's `causation_id` (nautilus@0.70, order FSM
+  `command_refused`, live manager `observe_order_event`); an answer without one clears every pending
   command of its kind and the order's whole inflight check, so a sibling
   command whose own answer is then lost to havoc loses inflight recovery. The
   adapter can only stamp the id on its own transport refusals (landed, see
@@ -846,9 +860,15 @@ classes.
   applied (trade id, side, price and quantity must match) and carries a
   correction id plus cumulative voided quantity and commission, so the wire
   void needs the original fill's economics or the adapter must keep them. The
-  other route, a mass-status order report with a lower `filled_qty` or a
-  `Voided` status, voids only at startup snapshot reconciliation, never on a
-  continuous check, so it cannot carry a mid-run bust.
+  other route is an order status report, and it splits by status
+  (nautilus@0.70, `generate_reconciliation_order_events` against
+  `generate_reconciliation_order_snapshot_events`): a lower `filled_qty` on a
+  working or filled status voids fills only in an authoritative snapshot (mass
+  status) and is ignored with a warning on a streamed report, while a `Voided`
+  status voids the retained fills down to the report's `filled_qty` on any
+  path, a streamed `reconcile_order_status_report` included. So a mid-run bust
+  can ride a report, but only as one that ends the order `Voided`, which suits
+  a bust of a finished order and not one of a still-working one.
 
 - A zero-price fill is still warned about and booked by `warn_zero_px`, so a
   position can carry `mark_px == 0` if the tape produces one.
@@ -860,8 +880,8 @@ classes.
 
 ## Adapter
 
-- **Mass status is acquired by bracketing, so it can starve.** Since nautilus
-  0.68 a failed mass status aborts `LiveNode` startup, and
+- **Mass status is acquired by bracketing, so it can starve.** A failed mass
+  status aborts `LiveNode` startup (nautilus@0.70), and
   `mass_status_bracket` fails after eight attempts in which fills kept
   booking - resting orders filling at boot, or a co-tenant connection on the
   same account trading through the window, can do that with no havoc armed.
@@ -940,20 +960,14 @@ classes.
   "cancels the remainder with reason", describes a log line rather than
   anything a host can read. Carrying it is a protocol change.
 
-- **`MogwaiTimer` no longer mirrors `LiveTimer` at the overflow edge.** 0.64
-  made a `LiveTimer` whose next fire would overflow treat the current fire as
-  its last. `MogwaiTimer` advances with `saturating_add`, so an unbounded timer
-  near `u64::MAX` would refire at the same instant instead of expiring.
-  Practically unreachable, but the comment claiming parity is now wrong by
-  that much.
-
 - **The adapter's default `account_type` misreads two of the venue's
   shapes, silently.** Found by the 0.65 sweep; the consumer-facing account is
   in `docs/oms-types.md` and `docs/config.md`. `MogwaiExecClientConfig`
   defaults to `Cash`. Under it a future is valued at full notional on top of a
   balance that never paid it, a negative venue balance freezes the nautilus
   account, and the venue's unfunded mode has every opening buy denied by
-  nautilus's risk engine before it is sent (re-read at 0.66, unchanged). The
+  nautilus's risk engine before it is sent (nautilus@0.70, the risk engine's
+  `balance_free` reads a missing balance row as zero). The
   adapter knows both halves at connect time - its own account type and every
   instrument's class, and whether the first account snapshot carries any balance row - so it could
   warn or refuse at the pairing rather than leave it to a doc paragraph. The
@@ -986,11 +1000,15 @@ classes.
   the engine, copied by the adapter into its existing `OrderRejected::new` call.
 
 - **`allows_reconciliation_overfill` is left at nautilus's default of false.
-  Not recommended to change.** The 0.66 hook is consulted only by
-  `reconcile_fill_report`, on fill history and mass status; live `OrderFilled`
-  events go through `check_overfill`, which never reads it. Duplicate fills,
-  including `DuplicateNextFill`, are caught by trade id before any quantity
-  check, and a partial fill never exceeds the venue's own quantity. The one real
+  Not recommended to change.** Re-read at nautilus@0.70: the hook is consulted
+  only through `raised_order_for_reconciliation_overfill`, on the fill-report
+  path (`reconcile_fill_report`, fill history and mass status), and never for
+  an already filled order, a fill-report order or a trade id the order holds;
+  live `OrderFilled` events go through `check_overfill`, which never reads it.
+  The 0.70 reconciliation fixes (#5874 purged-order double count, #5879 a
+  lower-quantity `Filled` report) do not touch it. Duplicate fills, including
+  `DuplicateNextFill`, are caught by trade id before any quantity check
+  (`validate_fill_for_order`), and a partial fill never exceeds the venue's own quantity. The one real
   overfill is a modify the venue applied while its `OrderUpdated` was dropped
   or delayed by havoc, which leaves nautilus's local quantity too low. A blanket
   true would hide a genuine overfill defect, which is the signal the havoc
@@ -1000,8 +1018,10 @@ classes.
 - **Cancel and modify rejections for finished orders may be refused by
   nautilus. Speculative, unconfirmed.** The venue sends `OrderCancelRejected`
   for a target already filled, canceled or expired, and the adapter forwards it
-  without reading the mirror's status. The 0.66 order state machine accepts
-  `CancelRejected` and `ModifyRejected` only from live statuses, so on a
+  without reading the mirror's status. The order state machine accepts
+  `CancelRejected` and `ModifyRejected` only from live statuses (nautilus@0.70,
+  `OrderStatus::transition`, pinned upstream by
+  `test_cancel_rejected_transition_matrix`), so on a
   terminal order it would refuse the transition. The expected effect is a
   logged invalid transition and nothing else, but nobody has observed it. A
   filter in the adapter would change what a host sees, so it is an owner
@@ -1059,8 +1079,10 @@ classes.
   makes it an owner decision.
 
 - **A free-balance reservation may outlive an order whose ack never reaches
-  nautilus. Speculative.** The 0.66 risk engine holds a reservation for every
-  approved order until the cache shows it open or closed. The mirror drops an
+  nautilus. Speculative.** The risk engine holds a reservation for every
+  approved order until the cache shows it open or closed, or merely in flight
+  on a wallet account (nautilus@0.70, `Reservation::is_released`); on a
+  margin or plain cash account a submitted order with no ack keeps it. The mirror drops an
   unknown-order rejection with only a warning, so an order whose `OrderAccepted`
   or `OrderRejected` is lost on the way to nautilus could keep its reservation,
   and every later buy on that account would see less free balance. Whether the
@@ -1073,15 +1095,17 @@ classes.
   adapter's own override could call it on the simulated clock instead of
   composing the reports itself - though not as a pure refactor: it asks for
   every order report in the lookback and bounds fills by it, where the
-  override takes open orders only and every fill of an open order (re-read at
-  0.67; the override's doc comment carries why). `EventEmitter::try_send_account_state` and
+  override takes open orders only and every fill of an open order (the
+  override's doc comment carries why). All three surfaces still exist at
+  nautilus@0.70 (`clients::execution::generate_mass_status`,
+  `ExecutionEventEmitter`'s `try_send_*`). `EventEmitter::try_send_account_state` and
   `try_send_order_event` report a failed send where the plain forms only warn,
   but the retained-sender witness already covers sender liveness. The report
   generators' `*_task` variants need nothing: when one returns `None` nautilus
   falls back to the inline generators the adapter overrides.
 
 - **`MogwaiClock` cancels a replaced timer silently.** nautilus's
-  `replace_existing_timer` logs a "Timer replaced" warning and skips
+  `replace_existing_timer` (nautilus@0.70) logs a "Timer replaced" warning and skips
   cancelling one that has already expired; ours cancels without a word. Minor,
   and recorded only so the parity claims in `clock.rs` are read with it in
   mind.
@@ -1175,11 +1199,16 @@ classes.
 
 - **`docs/havoc.md` does not say where a duplicated fill lands on a nautilus
   host.** The execution engine republishes every fill it declines on
-  `events.order_fill_declined.{instrument_id}` (re-read at 0.66), and a
-  `DuplicateNextFill` copy is declined as a duplicate trade id, so a host can
-  subscribe and observe the divergence rather than infer it from a log line. The
-  `DuplicateNextFill` row should say so, after a run confirms the copy
-  arrives on that topic rather than being dropped earlier in the adapter.
+  `events.order_fill_declined.{instrument_id}` (nautilus@0.70,
+  `handle_event_with_position_application`), and a `DuplicateNextFill` copy is
+  declined as a duplicate trade id (`validate_fill_for_order`), so a host can
+  subscribe and observe the divergence rather than infer it from a log line.
+  The `DuplicateNextFill` row should say so, after a run confirms the copy
+  arrives on that topic rather than being dropped earlier in the adapter. Since
+  0.70 canonical callbacks run after publishing and a handler can read a cache
+  already holding later events, so the row should also tell a subscriber to
+  read the declined event's payload, not the order's cached state, for what
+  was declined.
 
 - **`docs/havoc.md` was patched rather than rewritten** and wants the same
   headings-then-split treatment `reference/architecture.md` got - step one
@@ -1200,13 +1229,6 @@ classes.
   `an_eviction_reconnect_rebases_a_frontier_from_the_departed_cursor` has none.
   Reword the first two so no list or count is hard-coded, and move the third
   block onto its test.
-
-- **`reference/nautilus.md` carries a 0.67 stamp over text that now describes
-  0.69.** The money section opens "Verified at 0.67" yet its text covers the
-  snapshot-completeness flag that arrived with 0.69, and rule 4 (margin routed
-  by `instrument_id`, the collapse rule several adapter paths depend on) is
-  stamped 0.67 while the pin is 0.69. Re-read both against the pinned release
-  and restamp, or split the stamp per claim.
 
 ## Infrastructure
 

@@ -2650,14 +2650,15 @@ impl Engine {
         let mut out = Vec::new();
         if duplicate {
             // The duplicate is a byte-identical clone, `trade_id` included, and
-            // that is what a retransmitting venue sends. Verified 2026-08-23
-            // against nautilus 0.62, the version `mogwai-adapter` pins: a
-            // nautilus host never sees this arm. `ExecutionEngine`'s
-            // `validate_fill_for_order` calls `Order::is_duplicate_fill`, which
-            // matches on `trade_id`, `order_side`, `last_qty` and `last_px` at
-            // once - all four identical here - logs "Duplicate fill: ...
-            // skipping" and bails before the event reaches `Position::apply`,
-            // which would otherwise panic on a repeated trade id.
+            // that is what a retransmitting venue sends. A nautilus host never
+            // books this arm (nautilus@0.70, `validate_fill_for_order`):
+            // `ExecutionEngine`'s `validate_fill_for_order` calls
+            // `Order::is_duplicate_fill`, which matches the latest fill with
+            // the same `trade_id` and `order_side` on `last_qty` and `last_px`
+            // - all identical here - logs "Duplicate fill: ... skipping" and
+            // bails before the event reaches `Position::apply`. The declined
+            // copy is republished on `events.order_fill_declined.{instrument_id}`
+            // (nautilus@0.70, `handle_event_with_position_application`).
             //
             // So against nautilus the arm is inert on the event path, and that
             // was ruled the correct state on 2026-08-27, closing the choice the

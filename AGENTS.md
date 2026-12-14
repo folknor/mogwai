@@ -268,6 +268,10 @@ Every implementation spec that references these APIs states both paths: the
 implementer reads from `research/` and builds against the pinned release. The
 two are kept in sync, so what you read in `research/` is what compiles.
 
+A nautilus bump follows `reference/nautilus-bump.md`, and any claim about
+nautilus behaviour, in code or prose, carries the `nautilus@<minor>` marker
+that file defines, so the next bump finds it with one search.
+
 ### Bash rules
 
 - Never read or write from `/tmp`. All data lives in the project.

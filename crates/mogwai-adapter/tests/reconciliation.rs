@@ -198,9 +198,9 @@ async fn mass_status_pairs_an_open_orders_fill_outside_the_lookback() {
 }
 
 /// A fill booking between mass status's reads must not reach nautilus as an
-/// order report behind its own fills. Since nautilus 0.68 a snapshot whose
-/// order report states less cumulative quantity than its companion fills is
-/// void evidence, and startup reconciliation would emit an `OrderFillVoided`
+/// order report behind its own fills. A snapshot whose order report states
+/// less cumulative quantity than its companion fills is void evidence
+/// (nautilus@0.70, `generate_reconciliation_order_snapshot_events`), and startup reconciliation would emit an `OrderFillVoided`
 /// for a fill the venue never took back. The stub books T-2 on the open
 /// order right after the first order read; the old single pass paired the
 /// stale filled quantity of 1 with fills totalling 2.
@@ -819,7 +819,8 @@ async fn a_replaced_ledger_clears_what_the_old_one_left_in_the_cache() {
 /// rates, which `convert` leaves at zero, clearing the venue's rows and
 /// rewriting `locked`, and `generate_mass_status` forwarded a fresh snapshot
 /// to repair it. Since 0.68 both skip a cash or margin account whose
-/// `calculate_account_state` is false, and the repair is gone. This pins that
+/// `calculate_account_state` is false (nautilus@0.70, still so in
+/// `Portfolio`), and the repair is gone. This pins that
 /// upstream behaviour for a margin account, with an open order and an open
 /// position, so a pin that brings the clobber back fails here and the repair
 /// is owed again. Wallet and betting accounts still recompute at startup and

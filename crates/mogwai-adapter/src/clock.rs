@@ -609,12 +609,16 @@ impl MogwaiTimer {
                 // Production's async sender queues, so it already observes the
                 // advance before the runner drains and dispatches.
                 //
-                // A schedule can run out: no representable deadline after this
-                // one makes it the final event, and the timer ends after
+                // Either cadence can run out: no representable deadline after
+                // this one makes it the final event, and the timer ends after
                 // dispatching it with `next_time_ns` left at that last fire,
-                // as `LiveTimer` leaves an exhausted timer.
+                // as `LiveTimer` leaves an exhausted timer. A fixed interval
+                // whose next fire would overflow is exhausted the same way
+                // rather than saturating, which would refire at `u64::MAX`
+                // forever (nautilus@0.70, `next_time_after`'s `checked_add` in
+                // `common/src/live/timer.rs`).
                 let next = match &cadence {
-                    Cadence::Fixed(interval_ns) => Some(fire_ns.saturating_add(*interval_ns)),
+                    Cadence::Fixed(interval_ns) => fire_ns.checked_add(*interval_ns),
                     Cadence::Schedule { schedule, .. } => schedule
                         .next_after(ts_event, &mut schedule_index)
                         .map(u64::from)
@@ -1415,6 +1419,55 @@ mod tests {
             .map(|event| event.ts_event.as_u64())
             .collect();
         assert_eq!(fired, deadlines);
+    }
+
+    #[tokio::test]
+    async fn fixed_timer_whose_next_fire_overflows_ends_after_the_current_one() {
+        LocalSet::new()
+            .run_until(fixed_timer_whose_next_fire_overflows_ends_after_the_current_one_inner())
+            .await;
+    }
+
+    async fn fixed_timer_whose_next_fire_overflows_ends_after_the_current_one_inner() {
+        // A sim clock parked 100 ms below the top of the axis, so the first
+        // fire of a 60 ms timer lands 40 ms below it and the second would
+        // overflow. Like nautilus `LiveTimer`, that makes the first fire the
+        // last; saturating instead would park the next fire on `u64::MAX` and
+        // refire there forever, so the timer would never end.
+        let wall = mogwai_protocol::now_unix_nanos();
+        let sim = SimClock {
+            sim_epoch_ns: u64::MAX - 100_000_000,
+            wall_anchor_ns: wall,
+            speed: 1.0,
+        };
+        let (mut clock, events) = collecting_clock(sim);
+
+        clock
+            .set_timer_ns(
+                "edge",
+                DurationNanos::new(60_000_000),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("fixed timer arms");
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while clock.timer_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "a fixed timer whose next fire overflows never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        assert_eq!(
+            events.lock().expect("events lock").len(),
+            1,
+            "the fire before the overflow is the only one"
+        );
     }
 
     #[tokio::test]

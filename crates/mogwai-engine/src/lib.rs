@@ -811,10 +811,12 @@ pub struct Engine {
     /// The counters below are per ledger, so without a namespace two ledgers
     /// mint the same `V-1`. A host's nautilus cache outlives every one of
     /// them: a second account on the same venue, a ledger reset on reconnect
-    /// or a TTL collection, and a venue relaunch the adapter redials. Since
-    /// 0.69 `Cache::add_order` and `Cache::update_order` refuse a venue order
-    /// id another client order owns, and a recycled trade id is refused
-    /// against a retained position. The venue therefore gives every ledger a
+    /// or a TTL collection, and a venue relaunch the adapter redials.
+    /// `Cache::add_order` and `Cache::update_order` refuse a venue order id
+    /// another client order owns (nautilus@0.70,
+    /// `Cache::validate_venue_order_id_ownership`), and a recycled trade id is
+    /// refused against a retained position (nautilus@0.70,
+    /// `ExecutionEngine::validate_fill_for_order`). The venue therefore gives every ledger a
     /// random namespace, unique within its run by construction and across runs
     /// with overwhelming probability. See `mogwai_venue`'s
     /// `Run::ledger_namespace`.

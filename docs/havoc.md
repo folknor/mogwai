@@ -193,9 +193,10 @@ subagent before starting it did nothing and said nothing. An `account` the venue
 cannot parse as an id is now a `400` rather than a `202` that arms nothing.
 
 Startup reconciliation reads the venue over the same havoc-able socket, so a
-transport arm standing when a nautilus node starts can fail the start. Since
-nautilus 0.68 a failed mass status aborts `LiveNode` startup instead of being
-logged past (`reference/nautilus.md`, rule 11), and the adapter retries no
+transport arm standing when a nautilus node starts can fail the start. A failed
+mass status aborts `LiveNode` startup instead of being logged past
+(nautilus@0.70, `LiveNode`'s startup reconciliation; `reference/nautilus.md`,
+rule 11), and the adapter retries no
 read. The arms differ in how they reach it. `GoDark` fails startup when it
 drops any one of the mass-status replies, and a dropped reply stays lost after
 the blackout lifts; an arm that has already expired by the time the node

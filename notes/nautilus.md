@@ -22,8 +22,9 @@ asking upstream showed the other was never needed, so reading a PR title as
 closing an entry outright, and assuming the second patch was therefore owed,
 were both wrong. Ask upstream before concluding either way.
 
-Status lines below say "still open" against the pin, with the symbols that
-were read, so they stay true until the symbol changes rather than until the
+Status lines below say "still open" with a `nautilus@` marker naming the
+version verified against and the symbols that were read, per
+`reference/nautilus-bump.md`, so they stay true until the symbol changes rather than until the
 next bump.
 
 - **No channel for a declared feed gap.** `VenueMessage::FeedLagged` carries
@@ -44,7 +45,7 @@ next bump.
   error from `mogwai-adapter` mentioning a feed gap or a refused frame as a
   reconcile-and-distrust-the-window signal.
 
-  Still open at 0.69: `DataEvent` carries `Data`, `Response`, `RequestFailed`,
+  Still open (nautilus@0.70, `DataEvent`, `SystemEvent`): `DataEvent` carries `Data`, `Response`, `RequestFailed`,
   `ResponseEnvelope` and two `defi`-gated variants, and none of them means a
   hole in the stream - the three correlated ones answer a request the host
   made, and a live stream gap answers none. The enumeration in
@@ -64,7 +65,7 @@ next bump.
   queues it. The PR: a signal at the cache insertion boundary. No adapter-side
   latch can substitute.
 
-  Still open at 0.69. `Cache::add_account` writes the database, inserts into
+  Still open (nautilus@0.70, `Cache::add_account`). `Cache::add_account` writes the database, inserts into
   `accounts` and indexes `venue_account`, then returns without notifying
   waiters. `Portfolio::update_account` can publish a bus snapshot with
   `PortfolioSnapshot.is_registration` when the host enables the equity curve.
@@ -91,7 +92,7 @@ each one names.
   balance delta. The highest-value change in this list: it is additive, its
   shape is obvious - an `ExecutionEvent` variant plus a live emitter method -
   and mogwai emitting it correctly is what makes the gap visible. Still open
-  at 0.69:
+  (nautilus@0.70, `ExecutionEvent`, `PositionAdjustmentType`):
   `FundingSettlement` is consumed only by the model and backtest crates (the
   message bus carries a `get_funding_settlement_topic` and nothing in the live
   or execution crates publishes to it), `ExecutionEvent` has no variant for it,
@@ -103,13 +104,20 @@ each one names.
   closes positions is matching-engine-only. Dated futures are not honestly
   forward-testable until this exists.
 
-  Partly wired at 0.69. The live node subscribes to instrument closes unless
+  Partly wired (nautilus@0.70, `settlement::settle_instrument_close`,
+  `supports_position_settlement`). The live node subscribes to instrument closes unless
   the client declares `settles_contract_expirations`.
   `settlement::settle_instrument_close` acts on a `ContractExpired` close for
   a `BinaryOption`, settling its open positions at the close price.
-  `reconcile_option_deliveries` settles open Deribit `CryptoOption` positions
-  from mass-status delivery evidence. Both paths leave orders and dated
-  futures untouched. The upstream work still owes dated futures settlement
+  `reconcile_mass_status_settlements` settles open Deribit `CryptoOption`
+  positions from mass-status delivery evidence (`settle_option_delivery`).
+  Since 0.70, a `FillReport` with `is_settlement` set is routed by
+  `handle_fill_report` to `reconcile_position_settlement`, which closes
+  positions with a `PositionReplayEvent::Settled`; but
+  `account_settlement_from_fill` requires a sell priced in zero to one, and
+  `supports_position_settlement` admits only the `HYPERLIQUID` venue, so it
+  is a binary-option receipt path, not a general one. Every path leaves
+  orders and dated futures untouched. The upstream work still owes dated futures settlement
   and order cancellation. The mogwai adapter publishes no `InstrumentClose`.
 
 - **Wire variation margin settlement for dated futures on the live path.**
@@ -119,8 +127,13 @@ each one names.
   each settlement twice, in the balance and in unrealized PnL from the fill
   price. The mogwai-side choice remains in `notes/todo.md`.
 
-  Narrowed at 0.69. The backtest exchange enables the `MarginAccount`
-  variation ledger for futures-style options. The upstream work is to
+  Narrowed at 0.69, and still open (nautilus@0.70,
+  `validate_option_variation_instrument`). The backtest exchange enables the
+  `MarginAccount` variation ledger (`initialize_option_variations`,
+  `settle_option_variation`) only for an instrument whose `premium_style` is
+  `OptionPremiumStyle::FuturesStyle`, gated in
+  `validate_option_variation_instrument`, and nothing in the live crates
+  initializes it. The upstream work is to
   extend its class gate to `FuturesContract` and give the live path a way to
   initialize the ledger and route closes carrying
   `InstrumentCloseType::Settlement` into it. The enum value needs a live
@@ -129,7 +142,7 @@ each one names.
 - **Corporate actions.** Genuinely new - no dividend or split type exists
   anywhere. Splits are the hard half, because they rewrite an open position's
   quantity and average price retroactively. Only needed when equities become
-  real. Still open at 0.69: no dividend, split or corporate-action type exists under
+  real. Still open (nautilus@0.70, `nautilus_model::enums`): no dividend, split or corporate-action type exists under
   the model, execution or portfolio crates.
 
 - **`Equity` cannot express a fractional share.** Filed 2026-09-02. The
@@ -148,7 +161,7 @@ each one names.
   and normalizes quantity itself, so a preserved precision in `Params` would sit
   beside a wrong number rather than correct it.
 
-  Still open at 0.69: the three methods are trait bodies on `Equity`.
+  Still open (nautilus@0.70, `Equity::size_precision`): the three methods are trait bodies on `Equity`.
   `FuturesContract` has `size_increment`, `size_precision` and `multiplier`
   fields, but its constructor fixes size precision 0 and size increment 1 with
   no parameter and takes only the multiplier - which `convert` already guards
@@ -168,6 +181,7 @@ each one names.
   historical response carries no feed identity, so it cannot be attributed.
   Narrowed at 0.67: a window the adapter failed to retrieve is now a
   `DataRequestFailed` with a reason, so a failure no longer reads as sparsity.
-  Still open at 0.69 for the genuinely empty success: `TradesResponse` carries
+  Still open for the genuinely empty success (nautilus@0.70,
+  `TradesResponse`): `TradesResponse` carries
   correlation id, client id, its instrument ids, the window and `params`, and
   nothing naming the feed or why the window is empty.
